@@ -9,40 +9,40 @@ type Listener = (status: { lastPing: string | null; success: boolean }) => void;
 class SchedulerHeartbeat {
   private intervalId: any = null;
   private isChecking = false;
+  private lastPingAtMs = 0;
+  private readonly minPingGapMs = 3 * 60 * 1000;
+  private readonly intervalMs = 10 * 60 * 1000;
   private listeners: Set<Listener> = new Set();
   private lastStatus: { lastPing: string | null; success: boolean } = {
     lastPing: null,
     success: true,
   };
 
+  private handleVisibility = () => {
+    if (document.visibilityState === "visible") {
+      this.ping();
+    }
+  };
+
+  private handleFocusOrOnline = () => {
+    this.ping();
+  };
+
   start() {
     if (typeof window === "undefined") return;
     if (this.intervalId) return;
 
-    // Initial check on boot
+    // Initial check on boot (server caches groups in memory)
     this.ping();
 
-    // Regular heartbeat every 25 seconds (server runs its own 10s loop)
+    // Regular heartbeat every 10 minutes
     this.intervalId = setInterval(() => {
       this.ping();
-    }, 25000);
+    }, this.intervalMs);
 
-    // Ping whenever tab becomes visible
-    document.addEventListener("visibilitychange", () => {
-      if (document.visibilityState === "visible") {
-        this.ping();
-      }
-    });
-
-    // Ping on window focus
-    window.addEventListener("focus", () => {
-      this.ping();
-    });
-
-    // Ping when network reconnects
-    window.addEventListener("online", () => {
-      this.ping();
-    });
+    document.addEventListener("visibilitychange", this.handleVisibility);
+    window.addEventListener("focus", this.handleFocusOrOnline);
+    window.addEventListener("online", this.handleFocusOrOnline);
   }
 
   stop() {
@@ -50,11 +50,21 @@ class SchedulerHeartbeat {
       clearInterval(this.intervalId);
       this.intervalId = null;
     }
+    if (typeof window !== "undefined") {
+      document.removeEventListener("visibilitychange", this.handleVisibility);
+      window.removeEventListener("focus", this.handleFocusOrOnline);
+      window.removeEventListener("online", this.handleFocusOrOnline);
+    }
   }
 
-  async ping(): Promise<{ success: boolean; result?: any; status?: any }> {
+  async ping(force = false): Promise<{ success: boolean; result?: any; status?: any }> {
+    const now = Date.now();
+    if (!force && this.lastPingAtMs > 0 && now - this.lastPingAtMs < this.minPingGapMs) {
+      return { success: true };
+    }
     if (this.isChecking) return { success: true };
     this.isChecking = true;
+    this.lastPingAtMs = now;
 
     try {
       const res = await fetch("/api/discord/scheduler/check", {

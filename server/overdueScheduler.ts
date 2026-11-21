@@ -274,21 +274,113 @@ export async function sendOverdueBroadcastForGroup(
         lastAutoOverdueSlotKey: slotKey,
         discordSentSlotsToday: todaySent,
       });
-    } catch (updateErr) {
-      console.warn(`[AutoOverdue] Failed to update sent status for group ${group.id}:`, updateErr);
+
+      // Keep in-memory cache synchronized to avoid re-dispatching
+      const cached = cachedGroups.find((g) => g.id === group.id);
+      if (cached) {
+        cached.discordLastAutoOverdueBroadcast = new Date().toISOString();
+        cached.discordLastAutoOverdueSlot = effectiveSlot;
+        cached.lastAutoOverdueSlotKey = slotKey;
+        cached.discordSentSlotsToday = todaySent;
+      }
+    } catch (updateErr: any) {
+      if (isQuotaError(updateErr)) {
+        quotaBlockedUntilMs = Date.now() + QUOTA_BACKOFF_MS;
+      }
+      // Still mark in-memory cache so we don't spam Discord if Firestore write failed
+      const cached = cachedGroups.find((g) => g.id === group.id);
+      if (cached) {
+        const existingSent: string[] = Array.isArray(cached.discordSentSlotsToday) ? [...cached.discordSentSlotsToday] : [];
+        const todaySent = existingSent.filter((k) => k.startsWith(bkk.dateKey));
+        if (!todaySent.includes(slotKey)) todaySent.push(slotKey);
+        cached.discordSentSlotsToday = todaySent;
+        cached.lastAutoOverdueSlotKey = slotKey;
+      }
+      console.warn(`[AutoOverdue] Failed to update sent status for group ${group.id}:`, updateErr?.message || updateErr);
     }
 
     return { success: true };
   } catch (err: any) {
-    console.error(`[AutoOverdue] Error broadcasting for group ${group.id}:`, err);
+    if (isQuotaError(err)) {
+      quotaBlockedUntilMs = Date.now() + QUOTA_BACKOFF_MS;
+      console.warn(`[AutoOverdue] Firestore quota exceeded while broadcasting group ${group.id}. Backing off 30 minutes.`);
+    } else {
+      console.error(`[AutoOverdue] Error broadcasting for group ${group.id}:`, err);
+    }
     return { success: false, error: err.message };
   }
 }
 
+const GROUPS_CACHE_TTL_MS = 15 * 60 * 1000; // Refresh group metadata at most once every 15 minutes
+const MIN_AUTO_CHECK_GAP_MS = 3 * 60 * 1000; // Coalesce client heartbeat / cron pings
+const DISPATCH_FAIL_COOLDOWN_MS = 15 * 60 * 1000; // Avoid retry storms on failing webhooks
+const QUOTA_BACKOFF_MS = 30 * 60 * 1000; // Back off 30m if Firestore quota limit is reached
+
+let cachedGroups: Group[] = [];
+let lastGroupsFetchMs = 0;
+let lastAutoCheckMs = 0;
+let quotaBlockedUntilMs = 0;
+const failedDispatchCooldown = new Map<string, number>();
+
+function isQuotaError(err: any): boolean {
+  const code = String(err?.code || "").toLowerCase();
+  const msg = String(err?.message || err || "").toLowerCase();
+  return code.includes("resource-exhausted") || msg.includes("quota") || msg.includes("resource_exhausted");
+}
+
+function getPendingSlotsForGroup(
+  group: Group,
+  bkk: ReturnType<typeof getBangkokTimeDetails>,
+  forceTimeSlot?: string,
+  bypassDedup: boolean = false
+): string[] {
+  const isWebhookConfigured = Boolean(group.discordOverdueWebhookUrl?.trim());
+  const isEnabled = group.discordOverdueWebhookEnabled ?? isWebhookConfigured;
+  const isAutoScheduleEnabled = group.discordOverdueAutoSchedule ?? true;
+
+  if (!isWebhookConfigured || !isEnabled) return [];
+  if (!bypassDedup && !isAutoScheduleEnabled) return [];
+
+  const groupSlots = getGroupConfiguredSlots(group);
+  const slotsToSend: string[] = [];
+  const nowMs = Date.now();
+
+  if (forceTimeSlot) {
+    const targetKey = `${bkk.dateKey}_${forceTimeSlot}`;
+    const hasAlreadySent =
+      !bypassDedup &&
+      (group.discordSentSlotsToday?.includes(targetKey) || group.lastAutoOverdueSlotKey === targetKey);
+    const cooldownUntil = failedDispatchCooldown.get(`${group.id}_${targetKey}`) || 0;
+    if (!hasAlreadySent && (bypassDedup || nowMs >= cooldownUntil)) {
+      slotsToSend.push(forceTimeSlot);
+    }
+  } else {
+    for (const slotLabel of groupSlots) {
+      const slotMinutes = parseSlotTotalMinutes(slotLabel);
+      if (slotMinutes <= bkk.totalMinutes) {
+        const slotKey = `${bkk.dateKey}_${slotLabel}`;
+        const alreadySent =
+          !bypassDedup &&
+          (group.discordSentSlotsToday?.includes(slotKey) || group.lastAutoOverdueSlotKey === slotKey);
+        const cooldownUntil = failedDispatchCooldown.get(`${group.id}_${slotKey}`) || 0;
+        if (!alreadySent && (bypassDedup || nowMs >= cooldownUntil)) {
+          slotsToSend.push(slotLabel);
+        }
+      }
+    }
+
+    if (bypassDedup && slotsToSend.length === 0) {
+      slotsToSend.push(getClosestOrCurrentSlotLabel(bkk));
+    }
+  }
+
+  return slotsToSend;
+}
+
 /**
  * Check and execute scheduled overdue broadcasts for all enabled groups.
- * Guarantees that EVERY slot (06:00, 09:00, 11:30, 12:00, 15:00, 20:00) that has arrived today
- * and has not been sent yet will be dispatched.
+ * Uses an in-memory 15-minute group cache so routine ticks cost zero Firestore reads
+ * unless the cache expires or a scheduled slot actually becomes due.
  */
 export async function executeScheduledOverdueBroadcast(
   forceTimeSlot?: string,
@@ -296,66 +388,47 @@ export async function executeScheduledOverdueBroadcast(
 ): Promise<{ checked: number; sent: number; timeSlot: string; details: any[] }> {
   const bkk = getBangkokTimeDetails();
   const timeSlot = forceTimeSlot || getClosestOrCurrentSlotLabel(bkk);
+  const nowMs = Date.now();
 
-  console.log(`[AutoOverdue] Running check for Bangkok time: ${bkk.timeLabel} (${bkk.dateKey})`);
+  if (!bypassDedup && nowMs < quotaBlockedUntilMs) {
+    return { checked: 0, sent: 0, timeSlot, details: [] };
+  }
+
+  const cacheFresh = cachedGroups.length > 0 && nowMs - lastGroupsFetchMs < GROUPS_CACHE_TTL_MS;
+  const cachedHasPending = cacheFresh && cachedGroups.some((g) => getPendingSlotsForGroup(g, bkk, forceTimeSlot, bypassDedup).length > 0);
+
+  if (!bypassDedup && !forceTimeSlot && cacheFresh && !cachedHasPending) {
+    // Nothing due yet and cache is fresh -> zero Firestore reads
+    return { checked: 0, sent: 0, timeSlot, details: [] };
+  }
+
+  if (!bypassDedup && !forceTimeSlot && !cachedHasPending && nowMs - lastAutoCheckMs < MIN_AUTO_CHECK_GAP_MS) {
+    return { checked: 0, sent: 0, timeSlot, details: [] };
+  }
+
+  lastAutoCheckMs = nowMs;
 
   let checkedCount = 0;
   let sentCount = 0;
   const details: any[] = [];
 
   try {
-    const groupsSnap = await getDocs(collection(db, "groups"));
-    const groupsList = groupsSnap.docs.map((d) => ({ id: d.id, ...d.data() } as Group));
+    // Refresh groups from Firestore only when forced, cache expired, or a due slot needs latest dedup state
+    let groupsList = cachedGroups;
+    if (bypassDedup || forceTimeSlot || !cacheFresh || cachedHasPending) {
+      const groupsSnap = await getDocs(collection(db, "groups"));
+      groupsList = groupsSnap.docs.map((d) => ({ id: d.id, ...d.data() } as Group));
+      cachedGroups = groupsList;
+      lastGroupsFetchMs = Date.now();
+    }
 
     for (const group of groupsList) {
-      const isWebhookConfigured = Boolean(group.discordOverdueWebhookUrl?.trim());
-      const isEnabled = group.discordOverdueWebhookEnabled ?? isWebhookConfigured;
-      const isAutoScheduleEnabled = group.discordOverdueAutoSchedule ?? true;
-
-      if (!isWebhookConfigured || !isEnabled) {
-        continue;
-      }
-      if (!bypassDedup && !isAutoScheduleEnabled) {
+      const slotsToSend = getPendingSlotsForGroup(group, bkk, forceTimeSlot, bypassDedup);
+      if (slotsToSend.length === 0) {
         continue;
       }
 
       checkedCount++;
-
-      // Determine which slots to send for this group
-      const groupSlots = getGroupConfiguredSlots(group);
-      let slotsToSend: string[] = [];
-
-      if (forceTimeSlot) {
-        // Specific manual slot requested
-        const targetKey = `${bkk.dateKey}_${forceTimeSlot}`;
-        const hasAlreadySent =
-          !bypassDedup &&
-          (group.discordSentSlotsToday?.includes(targetKey) || group.lastAutoOverdueSlotKey === targetKey);
-
-        if (!hasAlreadySent) {
-          slotsToSend.push(forceTimeSlot);
-        }
-      } else {
-        // Auto check: find all configured slots whose time has arrived today and have not been sent yet
-        for (const slotLabel of groupSlots) {
-          const slotMinutes = parseSlotTotalMinutes(slotLabel);
-          if (slotMinutes <= bkk.totalMinutes) {
-            const slotKey = `${bkk.dateKey}_${slotLabel}`;
-            const alreadySent =
-              !bypassDedup &&
-              (group.discordSentSlotsToday?.includes(slotKey) || group.lastAutoOverdueSlotKey === slotKey);
-
-            if (!alreadySent) {
-              slotsToSend.push(slotLabel);
-            }
-          }
-        }
-
-        // If bypassDedup is true and still nothing was added, fallback to current or closest slot
-        if (bypassDedup && slotsToSend.length === 0) {
-          slotsToSend.push(getClosestOrCurrentSlotLabel(bkk));
-        }
-      }
 
       // Execute dispatch for each slot needing to be sent
       for (let i = 0; i < slotsToSend.length; i++) {
@@ -374,6 +447,11 @@ export async function executeScheduledOverdueBroadcast(
 
         if (result.success) {
           sentCount++;
+        } else {
+          failedDispatchCooldown.set(
+            `${group.id}_${bkk.dateKey}_${slotLabel}`,
+            Date.now() + DISPATCH_FAIL_COOLDOWN_MS
+          );
         }
 
         // Space out multiple dispatches to prevent Discord rate-limiting
@@ -382,15 +460,20 @@ export async function executeScheduledOverdueBroadcast(
         }
       }
     }
-  } catch (err) {
-    console.error("[AutoOverdue] Error scanning groups:", err);
+  } catch (err: any) {
+    if (isQuotaError(err)) {
+      quotaBlockedUntilMs = Date.now() + QUOTA_BACKOFF_MS;
+      console.warn("[AutoOverdue] Firestore daily read quota reached; pausing auto-checks for 30 minutes.");
+    } else {
+      console.error("[AutoOverdue] Error scanning groups:", err);
+    }
   }
 
   return { checked: checkedCount, sent: sentCount, timeSlot, details };
 }
 
 /**
- * Service to manage background periodic scheduler (every 10 seconds)
+ * Service to manage background periodic scheduler (60s clock check, 15m Firestore cache)
  */
 class OverdueSchedulerService {
   private intervalId: NodeJS.Timeout | null = null;
@@ -399,17 +482,17 @@ class OverdueSchedulerService {
   start() {
     if (this.intervalId) return;
 
-    console.log("[AutoOverdue Scheduler] Started background daemon (10s high-precision cadence).");
+    console.log("[AutoOverdue Scheduler] Started background daemon (60s clock check, 15m cache).");
 
-    // Initial check after 5 seconds
+    // Initial check after 15 seconds
     setTimeout(() => {
       this.checkTick().catch((err) => console.error("[AutoOverdue] Initial check error:", err));
-    }, 5000);
+    }, 15000);
 
-    // Run check every 10 seconds
+    // Check clock once per minute (reads Firestore only when cache expires or slot is due)
     this.intervalId = setInterval(() => {
       this.checkTick().catch((err) => console.error("[AutoOverdue Scheduler] Tick error:", err));
-    }, 10000);
+    }, 60000);
   }
 
   stop() {
@@ -444,6 +527,7 @@ class OverdueSchedulerService {
       scheduledHours: SCHEDULED_BANGKOK_HOURS,
       scheduledSlots: DEFAULT_SCHEDULED_SLOTS,
       reachedSlotsToday: reachedSlots,
+      quotaPaused: Date.now() < quotaBlockedUntilMs,
     };
   }
 }
@@ -461,8 +545,14 @@ export async function resetTodaySentSlots(groupId?: string): Promise<{ success: 
         discordSentSlotsToday: [],
         lastAutoOverdueSlotKey: "",
       });
+      const cached = cachedGroups.find((g) => g.id === d.id);
+      if (cached) {
+        cached.discordSentSlotsToday = [];
+        cached.lastAutoOverdueSlotKey = "";
+      }
       count++;
     }
+    failedDispatchCooldown.clear();
     return { success: true, count };
   } catch (err: any) {
     console.error("[AutoOverdue] Error resetting sent slots:", err);

@@ -36,10 +36,29 @@ const ALL_HOURLY_SLOTS = Array.from({ length: 24 }, (_, i) => {
 
 const DEFAULT_SCHEDULED_SLOTS = ["06:00", "09:00", "12:00", "15:00", "18:00", "20:00"];
 
+function isFirestoreQuotaError(err: any): boolean {
+  const code = String(err?.code || "").toLowerCase();
+  const msg = String(err?.message || err || "").toLowerCase();
+  return code.includes("resource-exhausted") || msg.includes("quota") || msg.includes("resource_exhausted");
+}
+
+function loadCachedArray<T>(key: string): T[] {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
 export default function App() {
-  const [groups, setGroups] = useState<Group[]>([]);
-  const [members, setMembers] = useState<Member[]>([]);
-  const [transactions, setTransactions] = useState<Transaction[]>([]);
+  const [groups, setGroups] = useState<Group[]>(() => loadCachedArray<Group>("sb_cache_groups"));
+  const [members, setMembers] = useState<Member[]>(() => loadCachedArray<Member>("sb_cache_members"));
+  const [transactions, setTransactions] = useState<Transaction[]>(() => loadCachedArray<Transaction>("sb_cache_txs"));
+  const [firestoreQuotaExceeded, setFirestoreQuotaExceeded] = useState(false);
+  const [quotaBannerDismissed, setQuotaBannerDismissed] = useState(false);
   const [deviceId, setDeviceId] = useState<string>(() => {
     let id = localStorage.getItem("sb_device_id");
     if (!id) {
@@ -305,9 +324,19 @@ export default function App() {
 
   // Load state from Firestore in real-time
   useEffect(() => {
+    const handleListenerError = (label: string, error: any) => {
+      if (isFirestoreQuotaError(error)) {
+        setFirestoreQuotaExceeded(true);
+        console.warn(`[Firestore] ${label} paused: daily read quota exceeded.`);
+      } else {
+        console.error(`Firestore ${label} listener error:`, error);
+      }
+    };
+
     const unsubscribeGroups = onSnapshot(
       collection(db, "groups"),
       (snapshot) => {
+        setFirestoreQuotaExceeded(false);
         const fetchedGroups: Group[] = [];
         snapshot.forEach((docSnap) => {
           const data = docSnap.data() as Group;
@@ -315,26 +344,34 @@ export default function App() {
         });
         fetchedGroups.sort((a, b) => new Date(a.createdAt || 0).getTime() - new Date(b.createdAt || 0).getTime());
         setGroups(fetchedGroups);
+        try {
+          localStorage.setItem("sb_cache_groups", JSON.stringify(fetchedGroups));
+        } catch {}
       },
-      (error) => console.error("Firestore groups listener error:", error)
+      (error) => handleListenerError("groups", error)
     );
 
     const unsubscribeMembers = onSnapshot(
       collection(db, "members"),
       (snapshot) => {
+        setFirestoreQuotaExceeded(false);
         const fetchedMembers: Member[] = [];
         snapshot.forEach((docSnap) => {
           const data = docSnap.data() as Member;
           fetchedMembers.push({ ...data, id: data.id || docSnap.id });
         });
         setMembers(fetchedMembers);
+        try {
+          localStorage.setItem("sb_cache_members", JSON.stringify(fetchedMembers));
+        } catch {}
       },
-      (error) => console.error("Firestore members listener error:", error)
+      (error) => handleListenerError("members", error)
     );
 
     const unsubscribeTransactions = onSnapshot(
       collection(db, "transactions"),
       (snapshot) => {
+        setFirestoreQuotaExceeded(false);
         const fetchedTransactions: Transaction[] = [];
         snapshot.forEach((docSnap) => {
           const data = docSnap.data() as Transaction;
@@ -342,8 +379,13 @@ export default function App() {
         });
         fetchedTransactions.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
         setTransactions(fetchedTransactions);
+        try {
+          // Strip large base64 slip images in localStorage cache to avoid storage quota issues
+          const slimTxs = fetchedTransactions.map(({ slipImageUrl, ...rest }) => rest);
+          localStorage.setItem("sb_cache_txs", JSON.stringify(slimTxs));
+        } catch {}
       },
-      (error) => console.error("Firestore transactions listener error:", error)
+      (error) => handleListenerError("transactions", error)
     );
 
     return () => {
@@ -449,7 +491,12 @@ export default function App() {
           }
         }
       } catch (err) {
-        console.error("Error syncing device profile:", err);
+        if (isFirestoreQuotaError(err)) {
+          setFirestoreQuotaExceeded(true);
+          console.warn("[Firestore] Device profile sync paused: daily read quota exceeded.");
+        } else {
+          console.error("Error syncing device profile:", err);
+        }
       }
     };
 
@@ -2004,6 +2051,37 @@ export default function App() {
 
       {/* Main Content Body */}
       <main className="flex-1 max-w-6xl w-full mx-auto px-4 md:px-6 py-8" id="main-content">
+        {firestoreQuotaExceeded && !quotaBannerDismissed && (
+          <div className="mb-5 bg-amber-500/10 border border-amber-500/30 rounded-2xl p-4 flex items-start justify-between gap-3 text-xs text-amber-200 shadow-lg">
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <div className="space-y-1 leading-relaxed">
+                <p className="font-bold text-amber-300">
+                  โควตาการอ่านข้อมูล Firestore รายวันเต็มชั่วคราว (กำลังแสดงข้อมูลแคชล่าสุด)
+                </p>
+                <p className="text-amber-200/80">
+                  โควตาฟรีรายวันจะรีเซ็ตอัตโนมัติในวันถัดไป (ระบบได้ปรับลดการเช็คเบื้องหลังเพื่อป้องกันโควตาเต็มซ้ำแล้ว) หรือตรวจสอบการอัปเกรดได้ที่{" "}
+                  <a
+                    href="https://console.firebase.google.com/project/charismatic-tempest-jn50x/firestore/databases/ai-studio-groupmonny-d4903458-7068-46d5-b42d-842f16808e01/data?openUpgradeDialog=true"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="underline font-semibold text-amber-300 hover:text-amber-100"
+                  >
+                    Firebase Console
+                  </a>
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setQuotaBannerDismissed(true)}
+              className="p-1 text-amber-300/70 hover:text-amber-100 rounded-lg hover:bg-amber-500/10 transition cursor-pointer shrink-0"
+              aria-label="ปิดการแจ้งเตือน"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
         {activeGroup ? (
           <div className="space-y-6">
             {/* Group Administration & Information Control Board */}
