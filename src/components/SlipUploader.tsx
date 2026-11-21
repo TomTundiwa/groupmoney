@@ -3,6 +3,7 @@ import { Member, ParsedSlipResult } from "../types";
 import { UploadCloud, FileText, Check, AlertCircle, Loader2, RefreshCw, UserPlus, Copy } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import { safeFetchJson } from "../lib/safeApi";
+import { getBangkokDateString, getBangkokTimeString, normalizeDateString, roundBaht, toAmount } from "../lib/carryover";
 
 interface SlipUploaderProps {
   members: Member[];
@@ -179,8 +180,8 @@ export default function SlipUploader({
       setParsedResult({
         senderName: "",
         amount: 0,
-        date: new Date(file.lastModified || Date.now()).toISOString().split("T")[0],
-        time: new Date(file.lastModified || Date.now()).toTimeString().slice(0, 5),
+        date: getBangkokDateString(file.lastModified || Date.now()),
+        time: getBangkokTimeString(file.lastModified || Date.now()),
         bank: "โอนเงินผ่านระบบธนาคาร",
         isSuccess: true, // true so manual bypass doesn't trigger AI success warning banner
       });
@@ -293,7 +294,7 @@ export default function SlipUploader({
     if (!parsedResult) return;
 
     // Validate manual override modifications
-    const finalAmount = Number(parsedResult.amount);
+    const finalAmount = roundBaht(toAmount(parsedResult.amount));
     if (isNaN(finalAmount) || finalAmount <= 0) {
       alert("กรุณาระบุจำนวนเงินโอนที่ถูกต้อง");
       return;
@@ -309,8 +310,16 @@ export default function SlipUploader({
       return;
     }
 
+    const normalizedDate = normalizeDateString(parsedResult.date) || getBangkokDateString();
+    const normalizedResult: ParsedSlipResult = {
+      ...parsedResult,
+      amount: finalAmount,
+      date: normalizedDate,
+      time: (parsedResult.time || "").trim() || getBangkokTimeString(),
+    };
+
     onUploadSuccess(
-      parsedResult,
+      normalizedResult,
       createNewMember ? "new" : selectedMemberId,
       createNewMember ? parsedResult.senderName : null,
       createNewMember ? newMemberNickname : null,
@@ -442,8 +451,8 @@ export default function SlipUploader({
                       setParsedResult({
                         senderName: "",
                         amount: 0,
-                        date: new Date().toISOString().split("T")[0],
-                        time: new Date().toTimeString().slice(0, 5),
+                        date: getBangkokDateString(),
+                        time: getBangkokTimeString(),
                         bank: "โอนเงินผ่านระบบธนาคาร",
                         isSuccess: true,
                       });

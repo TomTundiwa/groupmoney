@@ -1,4 +1,25 @@
-import { Member, Transaction } from "../types";
+import { Transaction } from "../types";
+
+export const BANGKOK_OFFSET_MS = 7 * 60 * 60 * 1000;
+
+export function toAmount(value: unknown): number {
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value : 0;
+  }
+  if (typeof value === "string") {
+    const cleaned = value.replace(/[,฿\s]/g, "").trim();
+    if (!cleaned) return 0;
+    const parsed = parseFloat(cleaned);
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+  return 0;
+}
+
+export function roundBaht(value: number): number {
+  const num = toAmount(value);
+  const rounded = Math.round((num + Number.EPSILON) * 100) / 100;
+  return rounded === 0 ? 0 : rounded;
+}
 
 export interface WeekCarryoverData {
   label: string; // "14 ก.ค. - 20 ก.ค."
@@ -8,9 +29,7 @@ export interface WeekCarryoverData {
   rawPaid: number;          // Actual amount paid in this specific week
   carriedIn: number;        // Carried over from the previous week
   lateFee: number;          // ค่าปรับจ่ายล่าช้าสำหรับสัปดาห์นี้
-  isLateFeeWaived?: boolean; // สัปดาห์นี้ได้รับการละเว้นค่าปรับหรือไม่
-  waivedLateFeeAmount?: number; // ยอดเงินค่าปรับที่ได้รับการยกเว้นในสัปดาห์นี้
-  overdueWeekNumber?: number; // สัปดาห์ที่ค้างชำระติดต่อกัน (1, 2, 3...)
+  lateFeeAccumulated: number; // ค่าปรับสะสมที่ยังค้างอยู่ในยอดหนี้
   available: number;        // rawPaid + carriedIn - lateFee
   target: number;           // targetAmountPerMember
   isPaidFully: boolean;
@@ -29,19 +48,24 @@ export interface MemberCarryoverResult {
     carriedOut: number;
     rawPaidThisWeek: number;
     lateFeeThisWeek: number;
-    isLateFeeWaived: boolean;
-    waivedLateFeeAmount: number;
-    overdueWeekNumber: number;
-    graceWeeks: number;
+    totalLateFeeInDeficit: number;
   };
   weeksHistory: WeekCarryoverData[];
 }
 
-/**
- * Convert any Date or date string to Bangkok Local Time (UTC+7) Date object
- * whose getHours(), getMinutes(), getDay(), getDate(), etc. represent Thailand time.
- */
-export function toBangkokDate(dateInput?: Date | string | number | null): Date {
+function normalizeYear(rawYear: number): number {
+  if (!Number.isFinite(rawYear)) return new Date().getUTCFullYear();
+  if (rawYear >= 2400 && rawYear <= 2700) {
+    return rawYear - 543;
+  }
+  if (rawYear >= 0 && rawYear < 100) {
+    // Thai 2-digit BE years (e.g. 67, 68, 69, 70) vs 2-digit AD years (e.g. 24, 25, 26)
+    return rawYear >= 43 ? 2500 + rawYear - 543 : 2000 + rawYear;
+  }
+  return rawYear;
+}
+
+function getBangkokDateParts(dateInput?: Date | string | number | null) {
   let d: Date;
   if (!dateInput) {
     d = new Date();
@@ -55,13 +79,63 @@ export function toBangkokDate(dateInput?: Date | string | number | null): Date {
     d = new Date();
   }
 
-  // Calculate UTC time in ms
-  const utcMs = d.getTime() + d.getTimezoneOffset() * 60000;
-  // Bangkok is UTC + 7 hours
-  return new Date(utcMs + 7 * 3600000);
+  const shifted = new Date(d.getTime() + BANGKOK_OFFSET_MS);
+  return {
+    year: shifted.getUTCFullYear(),
+    month: shifted.getUTCMonth(), // 0-indexed
+    day: shifted.getUTCDate(),
+    dayOfWeek: shifted.getUTCDay(), // 0 = Sun, 1 = Mon ... 6 = Sat
+    hour: shifted.getUTCHours(),
+    minute: shifted.getUTCMinutes(),
+    second: shifted.getUTCSeconds(),
+  };
 }
 
-export function getEarliestDate(groupCreatedAt: string, transactions: Transaction[]): Date {
+/**
+ * Construct an exact UTC Date instant from a Bangkok wall-clock date/time.
+ */
+export function fromBangkokComponents(
+  year: number,
+  monthIndex: number,
+  day: number,
+  hour = 0,
+  minute = 0,
+  second = 0,
+  ms = 0
+): Date {
+  return new Date(Date.UTC(year, monthIndex, day, hour, minute, second, ms) - BANGKOK_OFFSET_MS);
+}
+
+/**
+ * Format a Date as YYYY-MM-DD in Asia/Bangkok timezone.
+ */
+export function getBangkokDateString(dateInput?: Date | string | number | null): string {
+  const p = getBangkokDateParts(dateInput);
+  const mm = String(p.month + 1).padStart(2, "0");
+  const dd = String(p.day).padStart(2, "0");
+  return `${p.year}-${mm}-${dd}`;
+}
+
+/**
+ * Format a Date as HH:MM in Asia/Bangkok timezone.
+ */
+export function getBangkokTimeString(dateInput?: Date | string | number | null): string {
+  const p = getBangkokDateParts(dateInput);
+  const hh = String(p.hour).padStart(2, "0");
+  const mi = String(p.minute).padStart(2, "0");
+  return `${hh}:${mi}`;
+}
+
+/**
+ * Convert any Date or date string to a Date whose UTC-shifted local representation aligns with Thailand time.
+ * Kept for backwards compatibility.
+ */
+export function toBangkokDate(dateInput?: Date | string | number | null): Date {
+  const p = getBangkokDateParts(dateInput);
+  return new Date(p.year, p.month, p.day, p.hour, p.minute, p.second, 0);
+}
+
+export function getEarliestDate(groupCreatedAt: string, _transactions: Transaction[]): Date {
   let earliest = new Date(groupCreatedAt);
   if (isNaN(earliest.getTime())) {
     earliest = new Date();
@@ -70,94 +144,141 @@ export function getEarliestDate(groupCreatedAt: string, transactions: Transactio
 }
 
 /**
- * Calculate the starting Monday 00:00:00 for the weekly cycle that contains the given date.
- * Weekly cycle: Every Monday 00:00:00 until Sunday 23:59:59.
- * Cut-off is precisely every Monday at 00:00 น.
+ * Calculate the exact UTC instant for Monday 00:00:00.000 Bangkok time
+ * for the weekly cycle that contains the given date.
+ * Weekly cycle: Every Monday 00:00:00 until Sunday 23:59:59.999 (Asia/Bangkok).
  */
 export function getMondayOfDate(date: Date): Date {
-  const d = toBangkokDate(date);
-  const day = d.getDay();
-  // day: 0 is Sunday, 1 is Monday, ..., 6 is Saturday
-  // If Sunday (0), go back 6 days to Monday
-  // If Monday (1), 00:00:00 starts the new week
-  const diff = d.getDate() - day + (day === 0 ? -6 : 1);
-
-  const monday = new Date(d);
-  monday.setDate(diff);
-  monday.setHours(0, 0, 0, 0); // Monday 00:00:00.000
-  return monday;
+  const p = getBangkokDateParts(date);
+  const diffToMonday = p.dayOfWeek === 0 ? -6 : 1 - p.dayOfWeek;
+  return fromBangkokComponents(p.year, p.month, p.day + diffToMonday, 0, 0, 0, 0);
 }
 
 /**
- * Parse transaction date and time into a Date object matching Bangkok local time.
+ * Normalize a date string (AD or BE, YYYY-MM-DD or DD/MM/YYYY) into AD YYYY-MM-DD.
+ */
+export function normalizeDateString(dateStr?: string): string {
+  if (!dateStr || typeof dateStr !== "string") return "";
+  const trimmed = dateStr.trim();
+  if (!trimmed) return "";
+
+  // 1. Match YYYY-MM-DD or YYYY/MM/DD (4-digit year first)
+  const ymdMatch = trimmed.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:$|[^\d])/);
+  if (ymdMatch) {
+    const year = normalizeYear(parseInt(ymdMatch[1], 10));
+    const month = Math.min(12, Math.max(1, parseInt(ymdMatch[2], 10)));
+    const day = Math.min(31, Math.max(1, parseInt(ymdMatch[3], 10)));
+    return `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+  }
+
+  // 2. Match DD/MM/YYYY or DD-MM-YYYY (4-digit year last)
+  const dmy4Match = trimmed.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})(?:$|[^\d])/);
+  if (dmy4Match) {
+    const day = Math.min(31, Math.max(1, parseInt(dmy4Match[1], 10)));
+    const month = Math.min(12, Math.max(1, parseInt(dmy4Match[2], 10)));
+    const year = normalizeYear(parseInt(dmy4Match[3], 10));
+    return `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+  }
+
+  // 3. Match DD/MM/YY or DD-MM-YY (2-digit year last)
+  const dmy2Match = trimmed.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{2})(?:$|[^\d])/);
+  if (dmy2Match) {
+    const day = Math.min(31, Math.max(1, parseInt(dmy2Match[1], 10)));
+    const month = Math.min(12, Math.max(1, parseInt(dmy2Match[2], 10)));
+    const year = normalizeYear(parseInt(dmy2Match[3], 10));
+    return `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+  }
+
+  return "";
+}
+
+/**
+ * Parse transaction date and time into an exact UTC Date instant interpreted in Asia/Bangkok time.
  */
 export function parseTxDateTime(tx: Transaction): Date {
   if (tx.date) {
-    const parts = tx.date.split("-").map(Number);
-    if (parts.length === 3 && !isNaN(parts[0]) && !isNaN(parts[1]) && !isNaN(parts[2])) {
-      const year = parts[0];
-      const month = parts[1] - 1;
-      const day = parts[2];
-      let hour = 12;
-      let minute = 0;
-      let second = 0;
-      if (tx.time) {
-        const timeParts = tx.time.split(":").map(Number);
-        if (!isNaN(timeParts[0])) hour = timeParts[0];
-        if (!isNaN(timeParts[1])) minute = timeParts[1];
-        if (timeParts.length > 2 && !isNaN(timeParts[2])) second = timeParts[2];
+    const normalized = normalizeDateString(tx.date);
+    if (normalized) {
+      const parts = normalized.split("-").map(Number);
+      if (parts.length === 3 && !isNaN(parts[0]) && !isNaN(parts[1]) && !isNaN(parts[2])) {
+        const year = parts[0];
+        const month = parts[1] - 1;
+        const day = parts[2];
+        let hour = 12;
+        let minute = 0;
+        let second = 0;
+        if (tx.time) {
+          const cleanTime = tx.time.replace(/\s*(น\.|am|pm)\s*/gi, "").trim();
+          const timeParts = cleanTime.split(":").map(Number);
+          if (!isNaN(timeParts[0])) hour = Math.min(23, Math.max(0, timeParts[0]));
+          if (!isNaN(timeParts[1])) minute = Math.min(59, Math.max(0, timeParts[1]));
+          if (timeParts.length > 2 && !isNaN(timeParts[2])) second = Math.min(59, Math.max(0, timeParts[2]));
+        }
+        return fromBangkokComponents(year, month, day, hour, minute, second, 0);
       }
-      return new Date(year, month, day, hour, minute, second, 0);
+    }
+
+    // Check if tx.date is a full ISO string
+    const direct = new Date(tx.date);
+    if (!isNaN(direct.getTime())) {
+      return direct;
     }
   }
+
   if (tx.createdAt) {
-    return toBangkokDate(tx.createdAt);
+    const created = new Date(tx.createdAt);
+    if (!isNaN(created.getTime())) {
+      return created;
+    }
   }
-  return toBangkokDate();
+
+  return new Date();
 }
 
-export function generateWeeks(groupCreatedAt: string, transactions: Transaction[]): { label: string; cycleLabel: string; startDate: Date; endDate: Date }[] {
+export function formatThaiShortDate(d: Date): string {
+  return d.toLocaleDateString("th-TH", {
+    timeZone: "Asia/Bangkok",
+    day: "numeric",
+    month: "short",
+  });
+}
+
+export function generateWeeks(
+  groupCreatedAt: string,
+  transactions: Transaction[]
+): { label: string; cycleLabel: string; startDate: Date; endDate: Date }[] {
   const earliestDate = getEarliestDate(groupCreatedAt, transactions);
   let startMonday = getMondayOfDate(earliestDate);
   const currentMonday = getMondayOfDate(new Date());
 
   // Cap: If group creation date is in the future, cap startMonday to currentMonday
-  if (startMonday > currentMonday) {
-    startMonday = new Date(currentMonday);
+  if (startMonday.getTime() > currentMonday.getTime()) {
+    startMonday = new Date(currentMonday.getTime());
   }
 
-  // Cap: Do not allow generating more than 12 weeks into the past
-  const twelveWeeksAgo = new Date(currentMonday);
-  twelveWeeksAgo.setDate(twelveWeeksAgo.getDate() - 12 * 7);
-  if (startMonday < twelveWeeksAgo) {
-    startMonday = twelveWeeksAgo;
+  const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
+
+  // Sanity cap: Do not allow generating more than 520 weeks (10 years) into the past
+  const maxWeeksAgo = new Date(currentMonday.getTime() - 520 * WEEK_MS);
+  if (startMonday.getTime() < maxWeeksAgo.getTime()) {
+    startMonday = maxWeeksAgo;
   }
 
   const weeks: { label: string; cycleLabel: string; startDate: Date; endDate: Date }[] = [];
-  const iterDate = new Date(startMonday);
+  let iterMs = startMonday.getTime();
+  const currentMondayMs = currentMonday.getTime();
 
-  // Helper to format date in Thai
-  const formatDate = (d: Date) => {
-    return d.toLocaleDateString("th-TH", {
-      day: "numeric",
-      month: "short",
-    });
-  };
+  // Generate weeks up to current week (Cut-off: Every Monday at 00:00:00 Bangkok time)
+  while (iterMs <= currentMondayMs) {
+    const startOfWeek = new Date(iterMs); // Monday 00:00:00.000 Bangkok
+    const endOfWeek = new Date(iterMs + WEEK_MS - 1); // Sunday 23:59:59.999 Bangkok
+    const endSunday = new Date(iterMs + 6 * 24 * 60 * 60 * 1000 + 12 * 60 * 60 * 1000);
 
-  // Generate weeks up to current week (Cut-off: Every Monday at 00:00:00)
-  while (iterDate <= currentMonday) {
-    const startOfWeek = new Date(iterDate); // Monday 00:00:00.000
-    const nextMonday = new Date(iterDate);
-    nextMonday.setDate(iterDate.getDate() + 7);
-    nextMonday.setHours(0, 0, 0, 0);
+    const startFormatted = formatThaiShortDate(startOfWeek);
+    const endFormatted = formatThaiShortDate(endSunday);
 
-    const endOfWeek = new Date(nextMonday.getTime() - 1); // Sunday 23:59:59.999
-
-    const endSunday = new Date(startOfWeek);
-    endSunday.setDate(startOfWeek.getDate() + 6);
-
-    const label = `${formatDate(startOfWeek)} - ${formatDate(endSunday)}`;
-    const cycleLabel = `จ. ${formatDate(startOfWeek)} 00:00 น. - อา. ${formatDate(endSunday)} 23:59 น.`;
+    const label = `${startFormatted} - ${endFormatted}`;
+    const cycleLabel = `จ. ${startFormatted} 00:00 น. - อา. ${endFormatted} 23:59 น.`;
 
     weeks.push({
       label,
@@ -166,28 +287,21 @@ export function generateWeeks(groupCreatedAt: string, transactions: Transaction[
       endDate: endOfWeek,
     });
 
-    // Move to next Monday
-    iterDate.setDate(iterDate.getDate() + 7);
+    iterMs += WEEK_MS;
   }
 
   // Fallback: make sure we have at least the current week
   if (weeks.length === 0) {
-    const startOfWeek = new Date(currentMonday);
-    const nextMonday = new Date(currentMonday);
-    nextMonday.setDate(currentMonday.getDate() + 7);
-    nextMonday.setHours(0, 0, 0, 0);
+    const startOfWeek = new Date(currentMondayMs);
+    const endOfWeek = new Date(currentMondayMs + WEEK_MS - 1);
+    const endSunday = new Date(currentMondayMs + 6 * 24 * 60 * 60 * 1000 + 12 * 60 * 60 * 1000);
 
-    const endOfWeek = new Date(nextMonday.getTime() - 1);
-
-    const endSunday = new Date(startOfWeek);
-    endSunday.setDate(startOfWeek.getDate() + 6);
-
-    const label = `${formatDate(startOfWeek)} - ${formatDate(endSunday)}`;
-    const cycleLabel = `จ. ${formatDate(startOfWeek)} 00:00 น. - อา. ${formatDate(endSunday)} 23:59 น.`;
+    const startFormatted = formatThaiShortDate(startOfWeek);
+    const endFormatted = formatThaiShortDate(endSunday);
 
     weeks.push({
-      label,
-      cycleLabel,
+      label: `${startFormatted} - ${endFormatted}`,
+      cycleLabel: `จ. ${startFormatted} 00:00 น. - อา. ${endFormatted} 23:59 น.`,
       startDate: startOfWeek,
       endDate: endOfWeek,
     });
@@ -203,86 +317,85 @@ export function calculateMemberCarryover(
   groupCreatedAt: string,
   lateFeePerWeek: number = 0,
   initialCarryover: number = 0,
-  customLateFee?: number,
-  lateFeeGraceWeeks: number = 0,
-  customLateFeeGraceWeeks?: number
+  customLateFee?: number
 ): MemberCarryoverResult {
+  const safeTarget = Math.max(0, roundBaht(toAmount(targetAmount)));
+  const safeGroupLateFee = Math.max(0, roundBaht(toAmount(lateFeePerWeek)));
+  const safeInitialCarryover = roundBaht(toAmount(initialCarryover));
+
   const memberTxs = transactions.filter((t) => t.memberId === memberId);
-  const totalPaidAllTime = memberTxs.reduce((sum, t) => sum + t.amount, 0);
+  const totalPaidAllTime = roundBaht(memberTxs.reduce((sum, t) => sum + toAmount(t.amount), 0));
 
   const weekSpecs = generateWeeks(groupCreatedAt, transactions);
   const weeksHistory: WeekCarryoverData[] = [];
 
-  let currentCarryOver = initialCarryover;
-  let consecutiveOverdueWeeks = 0;
+  let currentCarryOver = safeInitialCarryover;
+  let runningUnpaidLateFees = 0;
 
-  const effectiveGraceWeeks = (customLateFeeGraceWeeks !== undefined && customLateFeeGraceWeeks !== null && String(customLateFeeGraceWeeks).trim() !== "")
-    ? Math.max(0, Number(customLateFeeGraceWeeks))
-    : Math.max(0, Number(lateFeeGraceWeeks) || 0);
+  const hasCustomLateFee =
+    customLateFee !== undefined &&
+    customLateFee !== null &&
+    String(customLateFee).trim() !== "" &&
+    Number.isFinite(toAmount(customLateFee));
+
+  const effectiveLateFee = hasCustomLateFee
+    ? Math.max(0, roundBaht(toAmount(customLateFee)))
+    : safeGroupLateFee;
 
   weekSpecs.forEach((spec, weekIdx) => {
-    // Filter transactions for this member in this week
     const isFirstWeek = weekIdx === 0;
+    const isLastWeek = weekIdx === weekSpecs.length - 1;
+
+    const startMs = spec.startDate.getTime();
+    const endMs = spec.endDate.getTime();
+
+    // Partition ALL member transactions uniquely so sum(rawPaid) === totalPaidAllTime
     const txsInWeek = memberTxs.filter((tx) => {
-      const txDate = parseTxDateTime(tx);
-      if (isFirstWeek) {
-        return txDate <= spec.endDate;
+      const txMs = parseTxDateTime(tx).getTime();
+      if (isFirstWeek && isLastWeek) {
+        return true;
       }
-      return txDate >= spec.startDate && txDate <= spec.endDate;
+      if (isFirstWeek) {
+        return txMs <= endMs;
+      }
+      if (isLastWeek) {
+        return txMs >= startMs;
+      }
+      return txMs >= startMs && txMs <= endMs;
     });
 
-    const rawPaid = txsInWeek.reduce((sum, tx) => sum + tx.amount, 0);
-    const effectiveLateFee = (customLateFee !== undefined && customLateFee !== null && String(customLateFee).trim() !== "") ? Number(customLateFee) : lateFeePerWeek;
+    const rawPaid = roundBaht(txsInWeek.reduce((sum, tx) => sum + toAmount(tx.amount), 0));
 
-    // ตรวจสอบว่าสัปดาห์นี้เริ่มต้นด้วยยอดค้างชำระยกมา หรือยอดโอนในสัปดาห์นี้ยังไม่ถึงเป้าหมาย
-    const hasCarriedDeficit = currentCarryOver < 0 && (!isFirstWeek || initialCarryover < 0);
-    const isUnpaidThisWeek = (rawPaid + currentCarryOver) < targetAmount;
-
-    if (hasCarriedDeficit) {
-      consecutiveOverdueWeeks += 1;
-    } else if (isUnpaidThisWeek) {
-      consecutiveOverdueWeeks = 1;
-    } else {
-      consecutiveOverdueWeeks = 0;
-    }
+    // ค่าปรับอัตโนมัติทุกวันจันทร์ 00:00 น. (เมื่อขึ้นสัปดาห์ใหม่แล้วยังมียอดค้างยกมาจากสัปดาห์ก่อน)
+    const hasOverdueFromPreviousWeek = !isFirstWeek && currentCarryOver < 0;
 
     let lateFee = 0;
-    let isLateFeeWaived = false;
-    let waivedLateFeeAmount = 0;
-
-    // คิดค่าปรับเมื่อมีหนี้ค้าง
-    if ((hasCarriedDeficit || isUnpaidThisWeek) && effectiveLateFee > 0) {
-      if (effectiveGraceWeeks > 0 && consecutiveOverdueWeeks <= effectiveGraceWeeks) {
-        // อยู่ในช่วงละเว้นค่าปรับที่ตั้งค่าไว้ในฟันเฟือง
-        isLateFeeWaived = true;
-        waivedLateFeeAmount = effectiveLateFee;
-        lateFee = 0;
-      } else {
-        // พ้นระยะเวลาละเว้น หรือไม่ได้ตั้งค่าละเว้น (คิดค่าปรับตามปกติ)
-        lateFee = effectiveLateFee;
-        isLateFeeWaived = false;
-        waivedLateFeeAmount = 0;
-      }
+    if (hasOverdueFromPreviousWeek && effectiveLateFee > 0) {
+      lateFee = effectiveLateFee;
     }
 
-    // ยอดเงินที่มีในสัปดาห์นี้ = ยอดโอนสัปดาห์นี้ + ยอดยกมา (ติดลบคือหนี้) - ค่าปรับ
-    const available = rawPaid + currentCarryOver - lateFee;
+    runningUnpaidLateFees = roundBaht(runningUnpaidLateFees + lateFee);
+
+    // ยอดเงินที่มีในสัปดาห์นี้ = ยอดโอนสัปดาห์นี้ + ยอดยกมา (ติดลบคือหนี้) - ค่าปรับสัปดาห์นี้
+    const available = roundBaht(rawPaid + currentCarryOver - lateFee);
 
     let isPaidFully = false;
     let deficit = 0;
     let carriedOut = 0;
+    let lateFeeAccumulated = 0;
 
-    if (available >= targetAmount) {
+    if (available >= safeTarget) {
       isPaidFully = true;
-      consecutiveOverdueWeeks = 0;
       // หากจ่ายครบถ้วน (ครอบคลุมทั้งเป้าหมาย ยอดค้าง และค่าปรับ) ยอดส่วนเกินจะถูกทบเป็นยอดบวก (+)
-      carriedOut = available - targetAmount;
+      carriedOut = roundBaht(available - safeTarget);
       deficit = 0;
+      runningUnpaidLateFees = 0;
+      lateFeeAccumulated = 0;
     } else {
       isPaidFully = false;
-      // หากโอนยอดไม่ครบตามที่ค้างตอนนั้น ยอดเงินค่าปรับและยอดค้างทั้งหมดจะยังคงอยู่และทบไปสัปดาห์ถัดไป
-      carriedOut = available - targetAmount;
-      deficit = targetAmount - available;
+      carriedOut = roundBaht(available - safeTarget);
+      deficit = roundBaht(safeTarget - available);
+      lateFeeAccumulated = roundBaht(Math.min(deficit, runningUnpaidLateFees));
     }
 
     weeksHistory.push({
@@ -293,21 +406,17 @@ export function calculateMemberCarryover(
       rawPaid,
       carriedIn: currentCarryOver,
       lateFee,
-      isLateFeeWaived,
-      waivedLateFeeAmount,
-      overdueWeekNumber: consecutiveOverdueWeeks,
+      lateFeeAccumulated,
       available,
-      target: targetAmount,
+      target: safeTarget,
       isPaidFully,
       deficit,
       carriedOut,
     });
 
-    // Set carryover for next week
     currentCarryOver = carriedOut;
   });
 
-  // The last element in weeksHistory represents the current week
   const currentWeekIdx = weeksHistory.length - 1;
   const currentWeek = weeksHistory[currentWeekIdx];
 
@@ -322,10 +431,7 @@ export function calculateMemberCarryover(
       carriedOut: currentWeek?.carriedOut ?? 0,
       rawPaidThisWeek: currentWeek?.rawPaid ?? 0,
       lateFeeThisWeek: currentWeek?.lateFee ?? 0,
-      isLateFeeWaived: currentWeek?.isLateFeeWaived ?? false,
-      waivedLateFeeAmount: currentWeek?.waivedLateFeeAmount ?? 0,
-      overdueWeekNumber: currentWeek?.overdueWeekNumber ?? 0,
-      graceWeeks: effectiveGraceWeeks,
+      totalLateFeeInDeficit: currentWeek?.lateFeeAccumulated ?? 0,
     },
     weeksHistory,
   };

@@ -22,12 +22,12 @@ class SchedulerHeartbeat {
     // Initial check on boot
     this.ping();
 
-    // Regular heartbeat every 25 seconds
+    // Regular heartbeat every 25 seconds (server runs its own 10s loop)
     this.intervalId = setInterval(() => {
       this.ping();
     }, 25000);
 
-    // Ping whenever tab becomes visible (user returns to page / unlocks phone)
+    // Ping whenever tab becomes visible
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "visible") {
         this.ping();

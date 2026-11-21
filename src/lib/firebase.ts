@@ -11,5 +11,4 @@ const firebaseConfig = {
 };
 
 const app = initializeApp(firebaseConfig);
-
 export const db = getFirestore(app, "ai-studio-groupmonny-d4903458-7068-46d5-b42d-842f16808e01");

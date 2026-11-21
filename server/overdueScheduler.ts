@@ -304,10 +304,10 @@ export async function executeScheduledOverdueBroadcast(
   const details: any[] = [];
 
   try {
-    const snap = await getDocs(collection(db, "groups"));
+    const groupsSnap = await getDocs(collection(db, "groups"));
+    const groupsList = groupsSnap.docs.map((d) => ({ id: d.id, ...d.data() } as Group));
 
-    for (const d of snap.docs) {
-      const group = { id: d.id, ...d.data() } as Group;
+    for (const group of groupsList) {
       const isWebhookConfigured = Boolean(group.discordOverdueWebhookUrl?.trim());
       const isEnabled = group.discordOverdueWebhookEnabled ?? isWebhookConfigured;
       const isAutoScheduleEnabled = group.discordOverdueAutoSchedule ?? true;
@@ -386,12 +386,11 @@ export async function executeScheduledOverdueBroadcast(
     console.error("[AutoOverdue] Error scanning groups:", err);
   }
 
-  console.log(`[AutoOverdue] Completed check: Checked ${checkedCount} groups, Sent ${sentCount} notifications`);
   return { checked: checkedCount, sent: sentCount, timeSlot, details };
 }
 
 /**
- * Service to manage background periodic scheduler (every 20 seconds)
+ * Service to manage background periodic scheduler (every 10 seconds)
  */
 class OverdueSchedulerService {
   private intervalId: NodeJS.Timeout | null = null;
@@ -400,26 +399,17 @@ class OverdueSchedulerService {
   start() {
     if (this.intervalId) return;
 
-    console.log("[AutoOverdue Scheduler] Started background daemon. Target Bangkok slots:", SCHEDULED_TIME_SLOT_LABELS);
+    console.log("[AutoOverdue Scheduler] Started background daemon (10s high-precision cadence).");
 
-    // Initial check after 2 seconds
+    // Initial check after 5 seconds
     setTimeout(() => {
       this.checkTick().catch((err) => console.error("[AutoOverdue] Initial check error:", err));
-    }, 2000);
+    }, 5000);
 
-    // Run check every 10 seconds for high precision
+    // Run check every 10 seconds
     this.intervalId = setInterval(() => {
       this.checkTick().catch((err) => console.error("[AutoOverdue Scheduler] Tick error:", err));
     }, 10000);
-
-    // Internal self-keepalive loop: ensure server event loop stays active
-    setInterval(() => {
-      fetch("http://localhost:3000/api/discord/scheduler/check", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ source: "server-internal-pulse" }),
-      }).catch(() => {});
-    }, 25000);
   }
 
   stop() {

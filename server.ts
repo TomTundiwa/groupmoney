@@ -3,6 +3,7 @@ import path from "path";
 import { GoogleGenAI, Type } from "@google/genai";
 import dotenv from "dotenv";
 import heicConvert from "heic-convert";
+import { getBangkokDateString, getBangkokTimeString, normalizeDateString, roundBaht, toAmount } from "./src/lib/carryover";
 
 dotenv.config();
 
@@ -114,20 +115,20 @@ app.post("/api/parse-slip", async (req, res) => {
 
     // Helper to parse SlipOK/Slip2Go date format
     const parseTransDate = (dateStr: string): string => {
-      if (!dateStr) return new Date().toISOString().split("T")[0];
-      const cleaned = dateStr.replace(/[^0-9]/g, ""); // e.g. "20240715"
+      if (!dateStr) return getBangkokDateString();
+      const cleaned = dateStr.replace(/[^0-9]/g, ""); // e.g. "20240715" or "25690715"
       if (cleaned.length === 8) {
-        return `${cleaned.substring(0, 4)}-${cleaned.substring(4, 6)}-${cleaned.substring(6, 8)}`;
+        const formatted = `${cleaned.substring(0, 4)}-${cleaned.substring(4, 6)}-${cleaned.substring(6, 8)}`;
+        return normalizeDateString(formatted) || getBangkokDateString();
       }
-      if (dateStr.includes("-")) {
-        return dateStr; // e.g. "2024-07-15"
-      }
-      return new Date().toISOString().split("T")[0];
+      const norm = normalizeDateString(dateStr);
+      if (norm) return norm;
+      return getBangkokDateString();
     };
 
     // Helper to parse SlipOK/Slip2Go time format
     const parseTransTime = (timeStr: string): string => {
-      if (!timeStr) return new Date().toTimeString().slice(0, 5);
+      if (!timeStr) return getBangkokTimeString();
       const cleaned = timeStr.replace(/[^0-9]/g, ""); // e.g. "142531"
       if (cleaned.length >= 4) {
         return `${cleaned.substring(0, 2)}:${cleaned.substring(2, 4)}`;
@@ -135,7 +136,7 @@ app.post("/api/parse-slip", async (req, res) => {
       if (timeStr.includes(":")) {
         return timeStr.slice(0, 5); // e.g. "14:25"
       }
-      return new Date().toTimeString().slice(0, 5);
+      return getBangkokTimeString();
     };
 
     const slipOkApiKey = process.env.SLIPOK_API_KEY;
@@ -380,7 +381,7 @@ Follow these strict rules to ensure absolute accuracy:
         console.warn("[SLIP PARSER] JSON.parse failed. Trying manual Regex extraction fallback...");
         // Extreme Regex manual extraction fallback
         const senderNameMatch = text.match(/"senderName"\s*:\s*"([^"]+)"/i);
-        const amountMatch = text.match(/"amount"\s*:\s*([0-9.]+)/i);
+        const amountMatch = text.match(/"amount"\s*:\s*"?([0-9,]+(?:\.[0-9]+)?)"?/i);
         const dateMatch = text.match(/"date"\s*:\s*"([^"]+)"/i);
         const timeMatch = text.match(/"time"\s*:\s*"([^"]+)"/i);
         const bankMatch = text.match(/"bank"\s*:\s*"([^"]+)"/i);
@@ -389,7 +390,7 @@ Follow these strict rules to ensure absolute accuracy:
         if (senderNameMatch || amountMatch) {
           return {
             senderName: senderNameMatch ? senderNameMatch[1] : "",
-            amount: amountMatch ? parseFloat(amountMatch[1]) : 0,
+            amount: amountMatch ? toAmount(amountMatch[1]) : 0,
             date: dateMatch ? dateMatch[1] : "",
             time: timeMatch ? timeMatch[1] : "",
             bank: bankMatch ? bankMatch[1] : "",
@@ -408,24 +409,9 @@ Follow these strict rules to ensure absolute accuracy:
       // Strip any accidental Thai prefixes that escaped the prompt instructions
       senderName = senderName.replace(/^(นาย|นาง|นางสาว|น\.ส\.|ด\.ช\.|ด\.ญ\.|mr\.|ms\.|mrs\.)\s*/i, "").trim();
 
-      let amount = parseFloat(data.amount);
-      if (isNaN(amount)) amount = 0;
+      const amount = roundBaht(toAmount(data.amount));
 
-      let date = (data.date || "").trim();
-      // If date includes Thai BE year (2500 - 2600), convert to Western Gregorian year (AD)
-      const yearMatch = date.match(/^(\d{4})/);
-      if (yearMatch) {
-        let year = parseInt(yearMatch[1]);
-        if (year >= 2500 && year <= 2600) {
-          year = year - 543;
-          date = date.replace(/^(\d{4})/, year.toString());
-        }
-      }
-
-      // Check date format validation (YYYY-MM-DD)
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
-        date = new Date().toISOString().split("T")[0]; // Safe default to today
-      }
+      const date = normalizeDateString(data.date) || getBangkokDateString();
 
       let time = (data.time || "").trim();
       // Ensure time contains only HH:MM (strip seconds or AM/PM/น.)
@@ -434,7 +420,7 @@ Follow these strict rules to ensure absolute accuracy:
         time = time.slice(0, 5);
       }
       if (!/^\d{2}:\d{2}$/.test(time)) {
-        time = new Date().toTimeString().slice(0, 5); // Safe default to current time
+        time = getBangkokTimeString(); // Safe default to current Bangkok time
       }
 
       return {
@@ -566,6 +552,8 @@ app.post("/api/discord/notify-transaction", async (req, res) => {
       memberTotalPaid,
       targetAmount,
       progressPercent,
+      weeklyAvailable,
+      weeklyDeficit,
       hasSlipImage,
       slipImageUrl,
     } = req.body;
@@ -574,12 +562,18 @@ app.post("/api/discord/notify-transaction", async (req, res) => {
       return res.status(400).json({ success: false, error: "Invalid Discord Webhook URL." });
     }
 
-    const formattedAmount = Number(amount || 0).toLocaleString("th-TH", {
+    const formattedAmount = roundBaht(toAmount(amount)).toLocaleString("th-TH", {
       minimumFractionDigits: 2,
       maximumFractionDigits: 2,
     });
 
     const hasImage = Boolean(slipImageUrl || hasSlipImage);
+    const hasWeeklyBreakdown = weeklyAvailable !== undefined && weeklyDeficit !== undefined;
+    const weeklyStatusText = hasWeeklyBreakdown
+      ? Number(weeklyDeficit) <= 0
+        ? `ครบถ้วนแล้ว ฿${Number(targetAmount || 0).toLocaleString("th-TH")} (${progressPercent || 100}%)`
+        : `฿${Math.max(0, Number(weeklyAvailable || 0)).toLocaleString("th-TH")} / ฿${Number(targetAmount || 0).toLocaleString("th-TH")} (${progressPercent || 0}% • ค้าง ฿${Number(weeklyDeficit).toLocaleString("th-TH")})`
+      : `฿${Number(memberTotalPaid || 0).toLocaleString("th-TH")}${targetAmount ? ` / ฿${Number(targetAmount).toLocaleString("th-TH")} (${progressPercent || 0}%)` : ""}`;
 
     const embed: Record<string, any> = {
       title: `💸 แจ้งเตือนการโอนเงิน: ${groupName || "ก๊วนออมเงิน"}`,
@@ -607,10 +601,19 @@ app.post("/api/discord/notify-transaction", async (req, res) => {
           inline: true,
         },
         {
-          name: "📊 ยอดสะสมรวม",
-          value: `฿${Number(memberTotalPaid || 0).toLocaleString("th-TH")}${targetAmount ? ` / ฿${Number(targetAmount).toLocaleString("th-TH")} (${progressPercent || 0}%)` : ""}`,
+          name: hasWeeklyBreakdown ? "📊 สถานะสัปดาห์นี้" : "📊 ยอดสะสมรวม",
+          value: weeklyStatusText,
           inline: true,
         },
+        ...(hasWeeklyBreakdown
+          ? [
+              {
+                name: "🏆 ยอดสะสมทั้งหมด",
+                value: `฿${Number(memberTotalPaid || 0).toLocaleString("th-TH")}`,
+                inline: true,
+              },
+            ]
+          : []),
         {
           name: "⚙️ วิธีบันทึก",
           value: `${method || "บันทึกข้อมูล"}${hasImage ? " (📎 แนบรูปสลิป)" : ""}`,

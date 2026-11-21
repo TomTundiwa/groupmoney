@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from "react";
+import React, { useState, useEffect, useMemo, useRef } from "react";
 import { Group, Member, Transaction, ParsedSlipResult } from "./types";
 import Header from "./components/Header";
 import WeeklyChart from "./components/WeeklyChart";
@@ -11,7 +11,15 @@ import { motion, AnimatePresence } from "motion/react";
 import { collection, doc, getDoc, setDoc, deleteDoc, updateDoc, onSnapshot, writeBatch, deleteField, addDoc } from "firebase/firestore";
 import { db } from "./lib/firebase";
 import { restoreStarterGroupData } from "./lib/restoreStarterData";
-import { calculateMemberCarryover } from "./lib/carryover";
+import {
+  calculateMemberCarryover,
+  getBangkokDateString,
+  getBangkokTimeString,
+  getMondayOfDate,
+  parseTxDateTime,
+  roundBaht,
+  toAmount,
+} from "./lib/carryover";
 import {
   safeFetchJson,
   testDiscordWebhookDirect,
@@ -44,6 +52,8 @@ export default function App() {
   const [profileRealName, setProfileRealName] = useState<string>(() => localStorage.getItem("sb_profile_realname") || "");
   const [profileEmoji, setProfileEmoji] = useState<string>(() => localStorage.getItem("sb_profile_emoji") || "🦊");
   const [profileMemberId, setProfileMemberId] = useState<string>(() => localStorage.getItem("sb_profile_member_id") || "");
+  const [onboardLoading, setOnboardLoading] = useState(false);
+  const [selectedOnboardGroup, setSelectedOnboardGroup] = useState<Group | null>(null);
 
   // Color Theme State: "mint" | "light" | "ocean" | "latte" | "indigo"
   const [currentTheme, setCurrentTheme] = useState<AppTheme>(() => {
@@ -146,7 +156,6 @@ export default function App() {
   const [editGroupError, setEditGroupError] = useState("");
   const [editGroupSuccess, setEditGroupSuccess] = useState(false);
   const [editLateFeePerWeek, setEditLateFeePerWeek] = useState<number>(0);
-  const [editLateFeeGraceWeeks, setEditLateFeeGraceWeeks] = useState<number>(0);
   const [editLateFeeNote, setEditLateFeeNote] = useState("");
   const [editLeaderPasscode, setEditLeaderPasscode] = useState("");
   const [editCoLeadersInput, setEditCoLeadersInput] = useState("");
@@ -221,10 +230,10 @@ export default function App() {
           body: JSON.stringify({ bypassDedup: true }),
         }
       );
-      if (res?.success) {
-        setCronCheckResult(`✓ ส่งการ์ดยอดค้างเข้า Discord สำเร็จแล้ว! (ส่ง ${res.sent || 1} รายการ)`);
+      if (res?.ok && res?.data?.success) {
+        setCronCheckResult(`✓ ส่งการ์ดยอดค้างเข้า Discord สำเร็จแล้ว! (ส่ง ${res.data.sent || 1} รายการ)`);
       } else {
-        setCronCheckResult(`แจ้งเตือน: ${res?.error || "ไม่สามารถส่งได้"}`);
+        setCronCheckResult(`แจ้งเตือน: ${res?.error || res?.data?.error || "ไม่สามารถส่งได้"}`);
       }
     } catch (err: any) {
       setCronCheckResult(`ผิดพลาด: ${err.message}`);
@@ -246,10 +255,10 @@ export default function App() {
           body: JSON.stringify({ groupId: activeGroupId }),
         }
       );
-      if (res?.success) {
+      if (res?.ok && res?.data?.success) {
         setCronCheckResult("✓ รีเซ็ตคิวส่งของวันนี้เรียบร้อยแล้ว สามารถเริ่มส่งรอบเวลาวันนี้ได้ใหม่ทันที");
       } else {
-        setCronCheckResult(`ผิดพลาด: ${res?.error || "ไม่สามารถรีเซ็ตได้"}`);
+        setCronCheckResult(`ผิดพลาด: ${res?.error || res?.data?.error || "ไม่สามารถรีเซ็ตได้"}`);
       }
     } catch (err: any) {
       setCronCheckResult(`ผิดพลาด: ${err.message}`);
@@ -300,44 +309,41 @@ export default function App() {
       collection(db, "groups"),
       (snapshot) => {
         const fetchedGroups: Group[] = [];
-        snapshot.forEach((doc) => {
-          fetchedGroups.push(doc.data() as Group);
+        snapshot.forEach((docSnap) => {
+          const data = docSnap.data() as Group;
+          fetchedGroups.push({ ...data, id: data.id || docSnap.id });
         });
-        fetchedGroups.sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
+        fetchedGroups.sort((a, b) => new Date(a.createdAt || 0).getTime() - new Date(b.createdAt || 0).getTime());
         setGroups(fetchedGroups);
       },
-      (error) => {
-        console.error("Firestore groups listener error:", error);
-      }
+      (error) => console.error("Firestore groups listener error:", error)
     );
 
     const unsubscribeMembers = onSnapshot(
       collection(db, "members"),
       (snapshot) => {
         const fetchedMembers: Member[] = [];
-        snapshot.forEach((doc) => {
-          fetchedMembers.push(doc.data() as Member);
+        snapshot.forEach((docSnap) => {
+          const data = docSnap.data() as Member;
+          fetchedMembers.push({ ...data, id: data.id || docSnap.id });
         });
         setMembers(fetchedMembers);
       },
-      (error) => {
-        console.error("Firestore members listener error:", error);
-      }
+      (error) => console.error("Firestore members listener error:", error)
     );
 
     const unsubscribeTransactions = onSnapshot(
       collection(db, "transactions"),
       (snapshot) => {
         const fetchedTransactions: Transaction[] = [];
-        snapshot.forEach((doc) => {
-          fetchedTransactions.push(doc.data() as Transaction);
+        snapshot.forEach((docSnap) => {
+          const data = docSnap.data() as Transaction;
+          fetchedTransactions.push({ ...data, id: data.id || docSnap.id });
         });
-        fetchedTransactions.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+        fetchedTransactions.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
         setTransactions(fetchedTransactions);
       },
-      (error) => {
-        console.error("Firestore transactions listener error:", error);
-      }
+      (error) => console.error("Firestore transactions listener error:", error)
     );
 
     return () => {
@@ -473,8 +479,6 @@ export default function App() {
     updateDeviceCloud();
   }, [createdGroupIds, unlockedGroupIds, activeGroupId, deviceId, profileNickname, profileRealName, profileEmoji, profileMemberId]);
 
-
-
   // Ensure activeGroupId is always set to a visible group
   useEffect(() => {
     if (visibleGroups.length > 0) {
@@ -484,11 +488,9 @@ export default function App() {
         setActiveGroupId(nextActiveId);
         localStorage.setItem("sb_active_id", nextActiveId);
       }
-    } else {
-      if (activeGroupId !== "") {
-        setActiveGroupId("");
-        localStorage.setItem("sb_active_id", "");
-      }
+    } else if (activeGroupId !== "") {
+      setActiveGroupId("");
+      localStorage.setItem("sb_active_id", "");
     }
   }, [groups, unlockedGroupIds, isLeader, activeGroupId]);
 
@@ -544,28 +546,89 @@ export default function App() {
     }
   };
 
-  const handleJoinGroupWithPasscode = (passcode: string): { success: boolean; groupName?: string; error?: string } => {
+  const handleJoinGroupWithPasscode = async (
+    passcode: string,
+    targetGroupId?: string
+  ): Promise<{ success: boolean; groupName?: string; error?: string }> => {
     const trimmed = passcode.trim();
     if (!trimmed) {
       return { success: false, error: "กรุณากรอกรหัสผ่านกลุ่มหรือชื่อก๊วน" };
     }
-    const lowerTrimmed = trimmed.toLowerCase();
-    const foundGroup = groups.find(
-      (g) =>
-        (g.passcode && g.passcode.trim().toLowerCase() === lowerTrimmed) ||
-        (g.name && g.name.trim().toLowerCase() === lowerTrimmed)
-    );
-    if (foundGroup) {
-      setUnlockedGroupIds((prev) => {
-        const next = prev.includes(foundGroup.id) ? prev : [...prev, foundGroup.id];
-        localStorage.setItem("sb_unlocked_groups", JSON.stringify(next));
-        return next;
+    const cleanInput = trimmed.toLowerCase();
+
+    // 1. First search in local groups state
+    let target = targetGroupId ? groups.find((g) => g.id === targetGroupId) : undefined;
+    if (target) {
+      const gPass = String(target.passcode || "").trim().toLowerCase();
+      const gLead = String(target.leaderPasscode || "").trim().toLowerCase();
+      const isMatch = (gPass && gPass === cleanInput) || (gLead && gLead === cleanInput) || (!gPass);
+      if (!isMatch) {
+        return { success: false, error: "รหัสผ่านไม่ถูกต้องสำหรับกลุ่มนี้" };
+      }
+    } else {
+      target = groups.find((g) => {
+        const gPass = String(g.passcode || "").trim().toLowerCase();
+        const gLead = String(g.leaderPasscode || "").trim().toLowerCase();
+        const gName = String(g.name || "").trim().toLowerCase();
+        const gId = String(g.id || "").toLowerCase();
+
+        // Exact match with passcode or leader passcode
+        if (gPass && gPass === cleanInput) return true;
+        if (gLead && gLead === cleanInput) return true;
+        // Group ID match
+        if (gId === cleanInput) return true;
+        // Group name match if group is public or user provided exact name for public group
+        if (gName === cleanInput && (!g.passcode || gPass === cleanInput)) return true;
+        return false;
       });
-      setActiveGroupId(foundGroup.id);
-      localStorage.setItem("sb_active_id", foundGroup.id);
-      return { success: true, groupName: foundGroup.name };
     }
-    return { success: false, error: "ไม่พบกลุ่มที่ตรงกับรหัสผ่านหรือชื่อก๊วนนี้" };
+
+    if (target) {
+      const isLeaderPasscode = Boolean(
+        target.leaderPasscode && String(target.leaderPasscode).trim().toLowerCase() === cleanInput
+      );
+
+      // 1. Update unlocked groups state & localStorage
+      const nextUnlocked = Array.from(new Set([...unlockedGroupIds, target.id]));
+      setUnlockedGroupIds(nextUnlocked);
+      localStorage.setItem("sb_unlocked_groups", JSON.stringify(nextUnlocked));
+
+      // 2. If matched leader passcode, also grant creator/leader access
+      let nextCreated = createdGroupIds;
+      if (isLeaderPasscode) {
+        nextCreated = Array.from(new Set([...createdGroupIds, target.id]));
+        setCreatedGroupIds(nextCreated);
+        localStorage.setItem("sb_created_groups", JSON.stringify(nextCreated));
+      }
+
+      // 3. Immediately set active group
+      setActiveGroupId(target.id);
+      localStorage.setItem("sb_active_id", target.id);
+
+      // 4. Immediately persist unlocked state and active group to Firestore device record
+      if (deviceId) {
+        try {
+          await setDoc(
+            doc(db, "devices", deviceId),
+            {
+              id: deviceId,
+              unlockedGroupIds: nextUnlocked,
+              createdGroupIds: nextCreated,
+              lastActiveGroupId: target.id,
+              lastActiveAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+            },
+            { merge: true }
+          );
+        } catch (err) {
+          console.warn("Error saving unlocked group to Firestore device:", err);
+        }
+      }
+
+      return { success: true, groupName: target.name };
+    }
+
+    return { success: false, error: "รหัสผ่านไม่ถูกต้อง หรือไม่พบกลุ่มนี้ในระบบ" };
   };
 
   const handleAddMember = async (name: string, nickname: string) => {
@@ -738,54 +801,63 @@ export default function App() {
 
       if (newTotalPaid !== undefined) {
         const memberTxs = transactions.filter((t) => t.memberId === memberId && t.groupId === activeGroupId);
-        const currentTotalPaid = memberTxs.reduce((sum, t) => sum + t.amount, 0);
-        const difference = newTotalPaid - currentTotalPaid;
+        const currentTotalPaid = roundBaht(memberTxs.reduce((sum, t) => sum + toAmount(t.amount), 0));
+        const targetTotalPaid = roundBaht(toAmount(newTotalPaid));
+        const difference = roundBaht(targetTotalPaid - currentTotalPaid);
 
-        if (difference !== 0) {
-          if (memberTxs.length === 1) {
-            await updateDoc(doc(db, "transactions", memberTxs[0].id), { amount: newTotalPaid });
-          } else if (newTotalPaid === 0) {
+        if (Math.abs(difference) >= 0.01) {
+          if (targetTotalPaid === 0) {
             const batch = writeBatch(db);
             memberTxs.forEach((tx) => {
               batch.delete(doc(db, "transactions", tx.id));
             });
             await batch.commit();
+          } else if (memberTxs.length === 0) {
+            const newTransaction: Transaction = {
+              id: `t-${Date.now()}`,
+              groupId: activeGroupId,
+              memberId,
+              amount: targetTotalPaid,
+              date: getBangkokDateString(),
+              time: getBangkokTimeString(),
+              bank: "ปรับปรุงยอดโดยแอดมิน",
+              senderNameText: name,
+              isAiParsed: false,
+              notes: "แอดมินปรับเปลี่ยนยอดเงินสะสม",
+              createdAt: new Date().toISOString(),
+            };
+            await setDoc(doc(db, "transactions", newTransaction.id), newTransaction);
+          } else if (memberTxs.length === 1) {
+            await updateDoc(doc(db, "transactions", memberTxs[0].id), { amount: targetTotalPaid });
           } else {
-            if (memberTxs.length === 0) {
+            const currentWeekStartMs = getMondayOfDate(new Date()).getTime();
+            const existingCurrentWeekAdminTx = memberTxs.find(
+              (tx) =>
+                !tx.isAiParsed &&
+                tx.bank === "ปรับปรุงยอดโดยแอดมิน" &&
+                parseTxDateTime(tx).getTime() >= currentWeekStartMs &&
+                roundBaht(toAmount(tx.amount) + difference) > 0
+            );
+
+            if (existingCurrentWeekAdminTx) {
+              await updateDoc(doc(db, "transactions", existingCurrentWeekAdminTx.id), {
+                amount: roundBaht(toAmount(existingCurrentWeekAdminTx.amount) + difference),
+              });
+            } else {
               const newTransaction: Transaction = {
                 id: `t-${Date.now()}`,
                 groupId: activeGroupId,
                 memberId,
-                amount: newTotalPaid,
-                date: new Date().toISOString().split("T")[0],
-                time: new Date().toTimeString().slice(0, 5),
+                amount: difference,
+                date: getBangkokDateString(),
+                time: getBangkokTimeString(),
                 bank: "ปรับปรุงยอดโดยแอดมิน",
                 senderNameText: name,
                 isAiParsed: false,
-                notes: "แอดมินปรับเปลี่ยนยอดเงินสะสม",
+                notes: "แอดมินปรับเปลี่ยนยอดเงิน",
                 createdAt: new Date().toISOString(),
               };
               await setDoc(doc(db, "transactions", newTransaction.id), newTransaction);
-            } else {
-              const lastTx = memberTxs[memberTxs.length - 1];
-              if (lastTx.amount + difference > 0) {
-                await updateDoc(doc(db, "transactions", lastTx.id), { amount: lastTx.amount + difference });
-              } else {
-                const newTransaction: Transaction = {
-                  id: `t-${Date.now()}`,
-                  groupId: activeGroupId,
-                  memberId,
-                  amount: difference,
-                  date: new Date().toISOString().split("T")[0],
-                  time: new Date().toTimeString().slice(0, 5),
-                  bank: "ปรับปรุงยอดโดยแอดมิน",
-                  senderNameText: name,
-                  isAiParsed: false,
-                  notes: "แอดมินปรับเปลี่ยนยอดเงิน",
-                  createdAt: new Date().toISOString(),
-                };
-                await setDoc(doc(db, "transactions", newTransaction.id), newTransaction);
-              }
             }
           }
         }
@@ -795,7 +867,7 @@ export default function App() {
     }
   };
 
-  const handleUpdateGroupLateFee = async (lateFeePerWeek: number, lateFeeNote: string, lateFeeGraceWeeks: number = 0) => {
+  const handleUpdateGroupLateFee = async (lateFeePerWeek: number, lateFeeNote: string) => {
     if (!activeGroupId) return;
     if (!isLeader) {
       alert("เฉพาะหัวหน้าก๊วนเท่านั้นที่สามารถแก้ไขค่าปรับของกลุ่มได้");
@@ -805,7 +877,6 @@ export default function App() {
       await updateDoc(doc(db, "groups", activeGroupId), {
         lateFeePerWeek,
         lateFeeNote,
-        lateFeeGraceWeeks,
       });
     } catch (err) {
       console.error("Error updating group late fee:", err);
@@ -820,28 +891,10 @@ export default function App() {
       return;
     }
     try {
-      // Calculate current total
-      const fromMembers = activeMembers.reduce((sum, member) => {
-        const carry = calculateMemberCarryover(
-          member.id,
-          activeTransactions,
-          activeGroup?.targetAmountPerMember || 0,
-          activeGroup?.createdAt || new Date().toISOString(),
-          activeGroup?.lateFeePerWeek || 0,
-          member.initialCarryover || 0,
-          member.customLateFee,
-          activeGroup?.lateFeeGraceWeeks || 0,
-          member.customLateFeeGraceWeeks
-        );
-        return sum + carry.totalPaidAllTime;
-      }, 0);
-
-      const unlinked = activeTransactions
-        .filter((t) => !activeMembers.some((m) => m.id === t.memberId))
-        .reduce((sum, t) => sum + t.amount, 0);
-
-      const currentTotal = fromMembers + unlinked;
-      const difference = newTotal - currentTotal;
+      // Calculate current total cleanly
+      const currentTotal = roundBaht(activeTransactions.reduce((sum, t) => sum + toAmount(t.amount), 0));
+      const targetTotal = roundBaht(toAmount(newTotal));
+      const difference = roundBaht(targetTotal - currentTotal);
 
       if (Math.abs(difference) < 0.01) {
         return;
@@ -851,12 +904,12 @@ export default function App() {
         groupId: activeGroupId,
         memberId: "",
         amount: difference,
-        date: new Date().toISOString().split("T")[0],
-        time: new Date().toTimeString().slice(0, 5),
+        date: getBangkokDateString(),
+        time: getBangkokTimeString(),
         bank: "กองกลาง (ปรับปรุงยอดรวม)",
         senderNameText: reason || "ปรับปรุงยอดกองกลางโดยตรง",
         isAiParsed: false,
-        notes: reason || `ปรับปรุงยอดรวมเงินกลุ่ม (เป้าหมายยอดรวม: ฿${newTotal.toLocaleString("th-TH")})`,
+        notes: reason || `ปรับปรุงยอดรวมเงินกลุ่ม (เป้าหมายยอดรวม: ฿${targetTotal.toLocaleString("th-TH")})`,
         createdAt: new Date().toISOString(),
       };
 
@@ -932,6 +985,8 @@ export default function App() {
 
   // Send Discord webhook notification when a transaction is added
   const sendDiscordTransactionNotification = async (params: {
+    txId?: string;
+    txObj?: Transaction;
     memberId: string;
     amount: number;
     bank: string;
@@ -951,12 +1006,40 @@ export default function App() {
     const memberNickname = params.overrideMemberNickname || member?.nickname || "สมาชิก";
     const memberName = params.overrideMemberName || member?.name || memberNickname;
 
-    const pastMemberTxs = transactions.filter(
-      (t) => t.memberId === params.memberId && t.groupId === activeGroupId
+    const effectiveTx: Transaction = params.txObj || {
+      id: params.txId || `tx-temp-${Date.now()}`,
+      groupId: activeGroupId,
+      memberId: params.memberId,
+      amount: roundBaht(toAmount(params.amount)),
+      date: params.date,
+      time: params.time,
+      bank: params.bank,
+      senderNameText: memberName,
+      isAiParsed: params.isAiParsed,
+      createdAt: new Date().toISOString(),
+    };
+
+    const groupTransactions = [
+      ...transactions.filter((t) => t.groupId === currentGroup.id && t.id !== effectiveTx.id),
+      effectiveTx,
+    ];
+
+    const target = roundBaht(toAmount(currentGroup.targetAmountPerMember));
+    const memberCalc = calculateMemberCarryover(
+      params.memberId,
+      groupTransactions,
+      target,
+      currentGroup.createdAt || new Date().toISOString(),
+      currentGroup.lateFeePerWeek || 0,
+      member?.initialCarryover || 0,
+      member?.customLateFee
     );
-    const newTotal = pastMemberTxs.reduce((sum, t) => sum + t.amount, 0) + params.amount;
-    const target = currentGroup.targetAmountPerMember || 0;
-    const progressPercent = target > 0 ? Math.round((newTotal / target) * 100) : 0;
+    const newTotal = memberCalc.totalPaidAllTime;
+    const weeklyAvailable = memberCalc.currentWeekStatus.available;
+    const weeklyDeficit = memberCalc.currentWeekStatus.deficit;
+    const progressPercent = target > 0
+      ? Math.max(0, Math.min(100, Math.round((weeklyAvailable / target) * 100)))
+      : 0;
 
     // -------------------------------------------------------------
     // 1. Webhook 1: แจ้งเตือนสลิป & ธุรกรรม (Transaction Slip Alert)
@@ -977,7 +1060,7 @@ export default function App() {
             groupName: currentGroup.name,
             memberNickname,
             memberName,
-            amount: params.amount,
+            amount: effectiveTx.amount,
             bank: params.bank,
             date: params.date,
             time: params.time,
@@ -986,6 +1069,8 @@ export default function App() {
             memberTotalPaid: newTotal,
             targetAmount: target,
             progressPercent,
+            weeklyAvailable,
+            weeklyDeficit,
             hasSlipImage: params.hasSlipImage,
             slipImageUrl: currentGroup.discordSendSlipImage !== false ? params.slipImageUrl : undefined,
           }),
@@ -996,11 +1081,11 @@ export default function App() {
           // Direct browser fallback to webhook
           const embed = {
             title: "💸 มีการบันทึกยอดเงินเข้าใหม่!",
-            description: `ก๊วน **${currentGroup.name}**\n👤 ผู้โอน: **${memberNickname}**${memberName && memberName !== memberNickname ? ` (${memberName})` : ""}\n💰 ยอดเงิน: **${params.amount.toLocaleString("th-TH")} บาท**\n🏦 บัญชี: ${params.bank || "-"}\n📅 วันเวลา: ${params.date} ${params.time}`,
+            description: `ก๊วน **${currentGroup.name}**\n👤 ผู้โอน: **${memberNickname}**${memberName && memberName !== memberNickname ? ` (${memberName})` : ""}\n💰 ยอดเงิน: **${effectiveTx.amount.toLocaleString("th-TH")} บาท**\n🏦 บัญชี: ${params.bank || "-"}\n📅 วันเวลา: ${params.date} ${params.time}`,
             color: 0x10B981,
             fields: [
-              { name: "📊 สะสมของสมาชิก", value: `${newTotal.toLocaleString("th-TH")} บาท`, inline: true },
-              { name: "🎯 เป้าหมาย", value: `${target.toLocaleString("th-TH")} บาท (${progressPercent}%)`, inline: true },
+              { name: "📊 สถานะสัปดาห์นี้", value: weeklyDeficit <= 0 ? `ครบถ้วน ฿${target.toLocaleString("th-TH")} (${progressPercent}%)` : `฿${Math.max(0, weeklyAvailable).toLocaleString("th-TH")} / ฿${target.toLocaleString("th-TH")} (${progressPercent}% • ค้าง ฿${weeklyDeficit.toLocaleString("th-TH")})`, inline: true },
+              { name: "🏆 สะสมทั้งหมด", value: `${newTotal.toLocaleString("th-TH")} บาท`, inline: true },
               { name: "📝 บันทึกโดย", value: params.isAiParsed ? "🤖 AI สแกนสลิป" : "✍️ บันทึกด้วยมือ", inline: true },
             ],
             footer: { text: "Group Money Tracker • Direct Notification" },
@@ -1032,22 +1117,9 @@ export default function App() {
 
     if (hasOverdueWebhook && isOverdueWebhookEnabled && allowOverdueOnTransfer) {
       try {
-        // Construct the newly updated transaction record so calculation has this new payment immediately
-        const newTx: Transaction = {
-          id: `tx-temp-${Date.now()}`,
-          groupId: activeGroupId,
-          memberId: params.memberId,
-          amount: params.amount,
-          date: params.date,
-          time: params.time,
-          bank: params.bank,
-          senderNameText: memberName,
-          isAiParsed: params.isAiParsed,
-          createdAt: new Date().toISOString(),
-        };
-        const updatedTransactions = [...transactions.filter((t) => t.id !== newTx.id), newTx];
+        const groupMembers = members.filter((m) => m.groupId === currentGroup.id);
 
-        const customNote = `💸 **${memberNickname}** โอนเงินเข้ากลุ่ม **+฿${params.amount.toLocaleString("th-TH")} บาท** (${params.isAiParsed ? "🤖 AI สแกนสลิป" : "✍️ บันทึกการโอน"})`;
+        const customNote = `💸 **${memberNickname}** โอนเงินเข้ากลุ่ม **+฿${effectiveTx.amount.toLocaleString("th-TH")} บาท** (${params.isAiParsed ? "🤖 AI สแกนสลิป" : "✍️ บันทึกการโอน"})`;
 
         const { ok, error } = await safeFetchJson("/api/discord/notify-overdue", {
           method: "POST",
@@ -1060,15 +1132,15 @@ export default function App() {
             customNote,
             mentionText: currentGroup.discordOverdueMentionText,
             group: currentGroup,
-            members,
-            transactions: updatedTransactions,
+            members: groupMembers,
+            transactions: groupTransactions,
           }),
         });
 
         if (!ok) {
           console.warn("[DISCORD Overdue] Server notify-overdue failed, fallback to direct dispatch:", error);
-          const overdueEmbed = createClientOverdueEmbed(currentGroup, members, updatedTransactions, "current");
-          overdueEmbed.description = `💸 **อัปเดตยอดค้าง: มีการโอนเงินเข้าใหม่!**\n🎉 **${memberNickname}** โอนเงินจำนวน **+฿${params.amount.toLocaleString("th-TH")} บาท**\n\n${overdueEmbed.description || ""}`;
+          const overdueEmbed = createClientOverdueEmbed(currentGroup, groupMembers, groupTransactions, "current");
+          overdueEmbed.description = `💸 **อัปเดตยอดค้าง: มีการโอนเงินเข้าใหม่!**\n🎉 **${memberNickname}** โอนเงินจำนวน **+฿${effectiveTx.amount.toLocaleString("th-TH")} บาท**\n\n${overdueEmbed.description || ""}`;
 
           await sendDiscordOverdueWebhookDirect(
             currentGroup.discordOverdueWebhookUrl!.trim(),
@@ -1110,13 +1182,14 @@ export default function App() {
         finalMemberId = newMemberId;
       }
 
+      const safeAmount = roundBaht(toAmount(parsed.amount));
       const newTransaction: Transaction = {
         id: `t-${Date.now()}`,
         groupId: activeGroupId,
         memberId: finalMemberId,
-        amount: parsed.amount,
-        date: parsed.date,
-        time: parsed.time,
+        amount: safeAmount,
+        date: parsed.date || getBangkokDateString(),
+        time: parsed.time || getBangkokTimeString(),
         bank: parsed.bank,
         senderNameText: parsed.senderName,
         isAiParsed: true,
@@ -1129,11 +1202,13 @@ export default function App() {
 
       // Trigger Discord Webhook Notification in background
       sendDiscordTransactionNotification({
+        txId: newTransaction.id,
+        txObj: newTransaction,
         memberId: finalMemberId,
-        amount: parsed.amount,
+        amount: safeAmount,
         bank: parsed.bank,
-        date: parsed.date,
-        time: parsed.time,
+        date: newTransaction.date,
+        time: newTransaction.time,
         notes: "สแกนสลิปโอนเงินด้วยระบบ AI อัตโนมัติ",
         isAiParsed: true,
         hasSlipImage: !!slipImageUrl,
@@ -1158,13 +1233,14 @@ export default function App() {
       return;
     }
     const matchedMember = members.find((m) => m.id === memberId);
+    const safeAmount = roundBaht(toAmount(amount));
     const newTransaction: Transaction = {
       id: `t-${Date.now()}`,
       groupId: activeGroupId,
       memberId,
-      amount,
-      date: new Date().toISOString().split("T")[0],
-      time: new Date().toTimeString().slice(0, 5),
+      amount: safeAmount,
+      date: getBangkokDateString(),
+      time: getBangkokTimeString(),
       bank,
       senderNameText: matchedMember ? matchedMember.name : "กรอกด้วยมือ",
       isAiParsed: false,
@@ -1178,8 +1254,10 @@ export default function App() {
 
       // Trigger Discord Webhook Notification in background
       sendDiscordTransactionNotification({
+        txId: newTransaction.id,
+        txObj: newTransaction,
         memberId,
-        amount,
+        amount: safeAmount,
         bank,
         date: newTransaction.date,
         time: newTransaction.time,
@@ -1193,20 +1271,29 @@ export default function App() {
     }
   };
 
-  const handleOnboardJoinSubmit = (e: React.FormEvent) => {
+  const handleOnboardJoinSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!onboardCode.trim()) return;
-    const result = handleJoinGroupWithPasscode(onboardCode);
-    if (result.success) {
-      setOnboardSuccess(result.groupName || "สำเร็จ");
-      setOnboardError("");
-      setOnboardCode("");
-      setTimeout(() => {
+    setOnboardLoading(true);
+    setOnboardError("");
+    try {
+      const result = await handleJoinGroupWithPasscode(onboardCode, selectedOnboardGroup?.id);
+      if (result.success) {
+        setOnboardSuccess(result.groupName || selectedOnboardGroup?.name || "สำเร็จ");
+        setOnboardError("");
+        setOnboardCode("");
+        setSelectedOnboardGroup(null);
+        setTimeout(() => {
+          setOnboardSuccess("");
+        }, 3000);
+      } else {
+        setOnboardError(result.error || "ไม่พบกลุ่มหรือรหัสผ่านไม่ถูกต้อง");
         setOnboardSuccess("");
-      }, 3000);
-    } else {
-      setOnboardError(result.error || "ไม่พบกลุ่มหรือรหัสผ่านไม่ถูกต้อง");
-      setOnboardSuccess("");
+      }
+    } catch (err: any) {
+      setOnboardError("เกิดข้อผิดพลาดในการตรวจสอบรหัสผ่าน กรุณาลองใหม่อีกครั้ง");
+    } finally {
+      setOnboardLoading(false);
     }
   };
 
@@ -1386,7 +1473,6 @@ export default function App() {
           name: editGroupName.trim(),
           targetAmountPerMember: editTargetAmount,
           lateFeePerWeek: editLateFeePerWeek,
-          lateFeeGraceWeeks: editLateFeeGraceWeeks,
           lateFeeNote: editLateFeeNote.trim(),
           description: editGroupDesc.trim(),
           passcode: editGroupPasscode.trim(),
@@ -1759,33 +1845,38 @@ export default function App() {
     }
   };
 
-  const handleClaimLeader = (e: React.FormEvent) => {
+  const handleClaimLeader = async (e: React.FormEvent) => {
     e.preventDefault();
     setClaimLeaderError("");
     setClaimLeaderSuccess(false);
     const currentGroup = groups.find((g) => g.id === activeGroupId);
     if (!currentGroup) return;
 
-    if (!currentGroup.leaderPasscode && !currentGroup.passcode) {
-      setCreatedGroupIds((prev) => {
-        const next = Array.from(new Set([...prev, currentGroup.id]));
-        localStorage.setItem("sb_created_groups", JSON.stringify(next));
-        return next;
-      });
+    const inputCode = claimLeaderPasscodeInput.trim().toLowerCase();
+    const groupPass = String(currentGroup.passcode || "").trim().toLowerCase();
+    const leadPass = String(currentGroup.leaderPasscode || "").trim().toLowerCase();
+
+    if (!leadPass && !groupPass) {
+      const next = Array.from(new Set([...createdGroupIds, currentGroup.id]));
+      setCreatedGroupIds(next);
+      localStorage.setItem("sb_created_groups", JSON.stringify(next));
+      if (deviceId) {
+        setDoc(doc(db, "devices", deviceId), { createdGroupIds: next }, { merge: true }).catch(() => {});
+      }
       setClaimLeaderSuccess(true);
       return;
     }
 
-    const inputCode = claimLeaderPasscodeInput.trim();
     if (
-      (currentGroup.leaderPasscode && inputCode === currentGroup.leaderPasscode) ||
-      (currentGroup.passcode && inputCode === currentGroup.passcode)
+      (leadPass && inputCode === leadPass) ||
+      (groupPass && inputCode === groupPass)
     ) {
-      setCreatedGroupIds((prev) => {
-        const next = Array.from(new Set([...prev, currentGroup.id]));
-        localStorage.setItem("sb_created_groups", JSON.stringify(next));
-        return next;
-      });
+      const next = Array.from(new Set([...createdGroupIds, currentGroup.id]));
+      setCreatedGroupIds(next);
+      localStorage.setItem("sb_created_groups", JSON.stringify(next));
+      if (deviceId) {
+        setDoc(doc(db, "devices", deviceId), { createdGroupIds: next }, { merge: true }).catch(() => {});
+      }
       setClaimLeaderSuccess(true);
       setClaimLeaderPasscodeInput("");
     } else {
@@ -1799,7 +1890,6 @@ export default function App() {
     setEditGroupName(group.name);
     setEditTargetAmount(group.targetAmountPerMember);
     setEditLateFeePerWeek(group.lateFeePerWeek || 0);
-    setEditLateFeeGraceWeeks(group.lateFeeGraceWeeks ?? 0);
     setEditLateFeeNote(group.lateFeeNote || "");
     setEditGroupDesc(group.description || "");
     setEditGroupPasscode(group.passcode || "");
@@ -1849,12 +1939,13 @@ export default function App() {
 
   // Filter members and transactions by current active group
   const activeMembers = members.filter((m) => m.groupId === activeGroupId);
+
   const activeTransactions = transactions.filter((t) => t.groupId === activeGroupId);
 
   const activeGroup = groups.find((g) => g.id === activeGroupId);
 
   // Computed summary stats for Overview & Navigation Tabs
-  const totalAmountCollected = activeTransactions.reduce((sum, t) => sum + (t.amount || 0), 0);
+  const totalAmountCollected = roundBaht(activeTransactions.reduce((sum, t) => sum + toAmount(t.amount), 0));
 
   const memberOverdueStats = useMemo(() => {
     if (!activeGroup) return { totalDebt: 0, overdueMembersCount: 0, fullyPaidCount: 0 };
@@ -1870,12 +1961,10 @@ export default function App() {
         activeGroup.createdAt || new Date().toISOString(),
         activeGroup.lateFeePerWeek || 0,
         member.initialCarryover || 0,
-        member.customLateFee,
-        activeGroup.lateFeeGraceWeeks || 0,
-        member.customLateFeeGraceWeeks
+        member.customLateFee
       );
       if (carry.currentWeekStatus.deficit > 0) {
-        debt += carry.currentWeekStatus.deficit;
+        debt = roundBaht(debt + carry.currentWeekStatus.deficit);
         overdueCount++;
       } else {
         fullyPaid++;
@@ -2209,7 +2298,6 @@ export default function App() {
                   transactions={activeTransactions}
                   targetAmountPerMember={activeGroup.targetAmountPerMember}
                   lateFeePerWeek={activeGroup.lateFeePerWeek || 0}
-                  lateFeeGraceWeeks={activeGroup.lateFeeGraceWeeks || 0}
                   lateFeeNote={activeGroup.lateFeeNote || ""}
                   groupCreatedAt={activeGroup.createdAt}
                   onAddMember={handleAddMember}
@@ -2378,12 +2466,22 @@ export default function App() {
                               setUnlockedGroupIds((prev) => Array.from(new Set([...prev, g.id])));
                               setActiveGroupId(g.id);
                             } else {
-                              setOnboardCode(g.passcode || g.name);
+                              setSelectedOnboardGroup(g);
+                              setOnboardCode("");
+                              setOnboardError("");
+                              const el = document.getElementById("onboard-passcode-input");
+                              if (el) el.focus();
                             }
                           }}
-                          className="text-xs bg-emerald-500 hover:bg-emerald-400 text-slate-950 px-3.5 py-1.5 rounded-xl font-bold transition cursor-pointer shrink-0"
+                          className={`text-xs px-3.5 py-1.5 rounded-xl font-bold transition cursor-pointer shrink-0 ${
+                            isUnlocked
+                              ? "bg-emerald-500 hover:bg-emerald-400 text-slate-950"
+                              : selectedOnboardGroup?.id === g.id
+                              ? "bg-amber-500 text-slate-950 ring-2 ring-amber-400/50 font-bold"
+                              : "bg-slate-800 hover:bg-slate-700 text-amber-300 border border-amber-500/30"
+                          }`}
                         >
-                          {isUnlocked ? "เข้าดูก๊วนนี้" : "เลือกก๊วนนี้"}
+                          {isUnlocked ? "เข้าดูก๊วนนี้" : selectedOnboardGroup?.id === g.id ? "กำลังใส่รหัส..." : "ใส่รหัสเข้าก๊วน 🔒"}
                         </button>
                       </div>
                     );
@@ -2394,36 +2492,73 @@ export default function App() {
 
             <form onSubmit={handleOnboardJoinSubmit} className="w-full bg-slate-900 border border-slate-800 p-6 rounded-3xl space-y-4 shadow-xl">
               <div className="text-left">
-                <label className="block text-xs font-semibold text-slate-400 mb-1.5 flex items-center gap-1.5 font-sans">
-                  <Sparkles className="w-3.5 h-3.5 text-amber-400" /> ป้อนรหัสผ่านเพื่อเข้าร่วมก๊วนเพื่อน
-                </label>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className="text-xs font-semibold text-slate-400 flex items-center gap-1.5 font-sans">
+                    <Sparkles className="w-3.5 h-3.5 text-amber-400" />
+                    <span>
+                      {selectedOnboardGroup
+                        ? `ป้อนรหัสผ่านเพื่อเข้าดูก๊วน "${selectedOnboardGroup.name}"`
+                        : "ป้อนรหัสผ่านเพื่อเข้าร่วมก๊วนเพื่อน"}
+                    </span>
+                  </label>
+                  {selectedOnboardGroup && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedOnboardGroup(null)}
+                      className="text-[10px] text-amber-400 hover:text-amber-300 underline cursor-pointer"
+                    >
+                      ยกเลิกเลือกก๊วนนี้
+                    </button>
+                  )}
+                </div>
                 <input
+                  id="onboard-passcode-input"
                   type="text"
                   required
                   value={onboardCode}
                   onChange={(e) => setOnboardCode(e.target.value)}
-                  placeholder="เช่น รหัสผ่าน 4 หลัก หรือชื่อก๊วนที่หัวหน้ากลุ่มตั้งไว้"
+                  placeholder={
+                    selectedOnboardGroup
+                      ? `เช่น รหัสผ่านของก๊วน ${selectedOnboardGroup.name}`
+                      : "เช่น รหัสผ่าน 4 หลัก หรือชื่อก๊วนที่หัวหน้ากลุ่มตั้งไว้"
+                  }
                   className="w-full px-4 py-3 bg-slate-950 border border-slate-800 rounded-xl text-center text-base font-mono focus:outline-none focus:border-emerald-500 text-slate-100 transition shadow-inner"
+                  autoFocus={Boolean(selectedOnboardGroup)}
                 />
               </div>
 
               {onboardError && (
-                <p className="text-xs text-rose-400 font-sans text-center">
+                <p className="text-xs text-rose-400 font-sans text-center bg-rose-500/10 border border-rose-500/20 py-1.5 px-2.5 rounded-lg">
                   ⚠️ {onboardError}
                 </p>
               )}
 
               {onboardSuccess && (
-                <p className="text-xs text-emerald-400 font-sans font-bold text-center">
+                <p className="text-xs text-emerald-400 font-sans font-bold text-center bg-emerald-500/10 border border-emerald-500/20 py-1.5 px-2.5 rounded-lg">
                   🎉 เข้าร่วมก๊วน "{onboardSuccess}" สำเร็จ! กำลังพาเข้ากลุ่ม...
                 </p>
               )}
 
               <button
                 type="submit"
-                className="w-full py-3 bg-emerald-500 hover:bg-emerald-400 text-slate-950 rounded-xl font-bold text-sm transition focus:outline-none shadow-md cursor-pointer flex items-center justify-center gap-2"
+                disabled={onboardLoading || !onboardCode.trim()}
+                className="w-full py-3 bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 rounded-xl font-bold text-sm transition focus:outline-none shadow-md cursor-pointer flex items-center justify-center gap-2"
               >
-                <span>ค้นหาและเข้าร่วมก๊วน</span>
+                {onboardLoading ? (
+                  <>
+                    <div className="w-4 h-4 border-2 border-slate-950/30 border-t-slate-950 rounded-full animate-spin" />
+                    <span>กำลังตรวจสอบรหัสผ่าน...</span>
+                  </>
+                ) : (
+                  <>
+                    <Key className="w-4 h-4" />
+                    <span>
+                      {selectedOnboardGroup
+                        ? `ปลดล็อกก๊วน "${selectedOnboardGroup.name}"`
+                        : "ค้นหาและเข้าร่วมก๊วน"}
+                    </span>
+                  </>
+                )}
               </button>
             </form>
 
@@ -2709,24 +2844,12 @@ export default function App() {
                       </div>
                     </div>
 
-                    {/* SECTION 2: Late Payment Fee Rules & Fine Exemption (Grace Period) */}
+                    {/* SECTION 2: Late Payment Fee Rules */}
                     <div className="bg-slate-950/60 border border-slate-800/80 rounded-2xl p-4 space-y-4">
-                      <div className="flex items-center justify-between">
-                        <h4 className="text-xs font-bold text-rose-400 uppercase tracking-wider flex items-center gap-1.5">
-                          <AlertTriangle className="w-3.5 h-3.5 text-rose-400" />
-                          <span>2. ตั้งค่าปรับจ่ายล่าช้า & การละเว้นค่าปรับ</span>
-                        </h4>
-                        {editLateFeeGraceWeeks > 0 ? (
-                          <span className="text-[10px] font-sans font-bold text-emerald-400 bg-emerald-500/10 border border-emerald-500/30 px-2 py-0.5 rounded-full flex items-center gap-1">
-                            <ShieldCheck className="w-3 h-3 text-emerald-400" />
-                            ละเว้น {editLateFeeGraceWeeks} สัปดาห์
-                          </span>
-                        ) : (
-                          <span className="text-[10px] font-sans font-bold text-slate-400 bg-slate-800/50 border border-slate-700/50 px-2 py-0.5 rounded-full">
-                            ไม่ละเว้น (ปรับทันที)
-                          </span>
-                        )}
-                      </div>
+                      <h4 className="text-xs font-bold text-rose-400 uppercase tracking-wider flex items-center gap-1.5">
+                        <AlertTriangle className="w-3.5 h-3.5 text-rose-400" />
+                        <span>2. ตั้งค่าปรับจ่ายล่าช้า</span>
+                      </h4>
 
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                         <div>
@@ -2756,74 +2879,12 @@ export default function App() {
                         </div>
                       </div>
 
-                      {/* Fine Exemption / Grace Period System */}
-                      <div className="pt-3 border-t border-slate-850 space-y-2.5">
-                        <div className="flex items-center justify-between">
-                          <label className="text-xs font-semibold text-emerald-300 flex items-center gap-1.5">
-                            <ShieldCheck className="w-4 h-4 text-emerald-400" />
-                            <span>🛡️ ระบบละเว้นค่าปรับ (ระบุจำนวนกี่อาทิตย์ / สัปดาห์)</span>
-                          </label>
-                          <span className="text-[11px] font-mono font-bold text-slate-300">
-                            {editLateFeeGraceWeeks === 0
-                              ? "ไม่ละเว้น (ปรับทันที)"
-                              : `ละเว้น ${editLateFeeGraceWeeks} สัปดาห์แรก`}
-                          </span>
-                        </div>
-
-                        {/* Quick Presets for Weeks */}
-                        <div className="flex flex-wrap gap-1.5">
-                          {[
-                            { weeks: 0, label: "0 อาทิตย์ (ไม่ละเว้น)" },
-                            { weeks: 1, label: "1 อาทิตย์ (ผ่อนปรน 1 สัปดาห์)" },
-                            { weeks: 2, label: "2 อาทิตย์" },
-                            { weeks: 3, label: "3 อาทิตย์" },
-                            { weeks: 4, label: "4 อาทิตย์ (1 เดือน)" },
-                          ].map((item) => (
-                            <button
-                              key={item.weeks}
-                              type="button"
-                              onClick={() => setEditLateFeeGraceWeeks(item.weeks)}
-                              className={`px-2.5 py-1 rounded-lg text-xs font-sans transition-all cursor-pointer ${
-                                editLateFeeGraceWeeks === item.weeks
-                                  ? "bg-emerald-500 text-slate-950 font-bold shadow-sm shadow-emerald-950/40"
-                                  : "bg-slate-900 border border-slate-800 text-slate-300 hover:text-slate-100 hover:border-slate-700"
-                              }`}
-                            >
-                              {item.label}
-                            </button>
-                          ))}
-                        </div>
-
-                        <div className="flex items-center gap-2 pt-1">
-                          <input
-                            type="number"
-                            min={0}
-                            max={52}
-                            value={editLateFeeGraceWeeks}
-                            onChange={(e) => setEditLateFeeGraceWeeks(Math.max(0, parseInt(e.target.value) || 0))}
-                            className="w-24 px-3.5 py-1.5 bg-slate-900 border border-slate-800 rounded-xl text-xs font-mono text-emerald-400 font-bold focus:outline-none focus:border-emerald-500 transition shadow-inner"
-                          />
-                          <span className="text-xs text-slate-400">สัปดาห์ / อาทิตย์ (สามารถพิมพ์ตัวเลขระบุจำนวนสัปดาห์ได้เอง)</span>
-                        </div>
-                      </div>
-
-                      <div className="text-[11px] text-slate-300/90 leading-relaxed font-sans bg-slate-900/80 border border-slate-800 px-3.5 py-2.5 rounded-xl space-y-1">
+                      <div className="text-[11px] text-slate-300/90 leading-relaxed font-sans bg-slate-900/80 border border-slate-800 px-3.5 py-2.5 rounded-xl">
                         <p className="flex items-center gap-1.5 font-semibold text-rose-300">
                           <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
                           <span>
                             กฎค่าปรับ: ปรับสัปดาห์ละ {editLateFeePerWeek || 0} บาท ตัดรอบคิดค่าปรับทุกวันจันทร์ เวลา 00:00 น.
                           </span>
-                        </p>
-                        <p className="text-[10px] text-emerald-300/90 leading-normal pl-5">
-                          {editLateFeeGraceWeeks > 0 ? (
-                            <>
-                              🛡️ <strong>เปิดใช้งานระบบละเว้นค่าปรับ:</strong> เมื่อสมาชิกเริ่มมียอดค้างชำระ จะได้รับการยกเว้นค่าปรับในช่วง <strong>{editLateFeeGraceWeeks} สัปดาห์แรก</strong>ที่ค้าง และจะเริ่มคิดค่าปรับเมื่อค้างชำระติดต่อกันตั้งแต่สัปดาห์ที่ <strong>{editLateFeeGraceWeeks + 1}</strong> เป็นต้นไป
-                            </>
-                          ) : (
-                            <>
-                              ℹ️ สมาชิกที่มียอดค้างชำระจะถูกคิดค่าปรับทันทีตั้งแต่สัปดาห์แรกที่มียอดค้าง (ไม่มีการละเว้น)
-                            </>
-                          )}
                         </p>
                       </div>
                     </div>

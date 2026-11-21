@@ -2,7 +2,7 @@
  * Safe API request helper that guarantees no JSON parsing crashes on HTML responses.
  * Prevents "Unexpected token 'T', 'The page c'... is not valid JSON" errors.
  */
-import { calculateMemberCarryover } from "./carryover";
+import { calculateMemberCarryover, roundBaht, toAmount } from "./carryover";
 import { Group, Member, Transaction } from "../types";
 
 export interface SafeApiResponse<T = any> {
@@ -205,9 +205,7 @@ export function createClientOverdueEmbed(
       group.createdAt,
       lateFeePerWeek,
       member.initialCarryover || 0,
-      member.customLateFee,
-      group.lateFeeGraceWeeks || 0,
-      member.customLateFeeGraceWeeks
+      member.customLateFee
     );
 
     const weeksCount = calc.weeksHistory.length;
@@ -217,25 +215,19 @@ export function createClientOverdueEmbed(
     let isPaidFully = false;
     let rawPaid = 0;
     let totalLateFee = 0;
-    let carriedOut = 0;
-    let isLateFeeWaived = false;
 
     if (isPrevious && weeksCount >= 2) {
       targetWeekData = calc.weeksHistory[weeksCount - 2];
-      deficit = targetWeekData.deficit || 0;
+      deficit = roundBaht(targetWeekData.deficit || 0);
       isPaidFully = targetWeekData.isPaidFully && deficit <= 0;
-      rawPaid = targetWeekData.rawPaid || 0;
-      carriedOut = targetWeekData.carriedOut || 0;
-      totalLateFee = targetWeekData.lateFee || 0;
-      isLateFeeWaived = targetWeekData.isLateFeeWaived || false;
+      rawPaid = roundBaht(targetWeekData.rawPaid || 0);
+      totalLateFee = roundBaht(targetWeekData.lateFee || 0);
     } else {
       targetWeekData = calc.weeksHistory[weeksCount - 1];
-      deficit = calc.currentWeekStatus.deficit || 0;
+      deficit = roundBaht(calc.currentWeekStatus.deficit || 0);
       isPaidFully = calc.currentWeekStatus.isPaidFully && deficit <= 0;
-      rawPaid = calc.currentWeekStatus.rawPaidThisWeek || 0;
-      carriedOut = calc.currentWeekStatus.carriedOut || 0;
-      totalLateFee = calc.currentWeekStatus.lateFeeThisWeek || 0;
-      isLateFeeWaived = calc.currentWeekStatus.isLateFeeWaived || false;
+      rawPaid = roundBaht(calc.currentWeekStatus.rawPaidThisWeek || 0);
+      totalLateFee = roundBaht(calc.currentWeekStatus.lateFeeThisWeek || 0);
     }
 
     return {
@@ -243,17 +235,15 @@ export function createClientOverdueEmbed(
       deficit,
       isPaidFully,
       rawPaid,
-      carriedOut,
       totalLateFee,
-      isLateFeeWaived,
       targetWeekData,
     };
   });
 
   const unpaidList = memberStatuses.filter((s) => !s.isPaidFully || s.deficit > 0);
   const paidList = memberStatuses.filter((s) => s.isPaidFully && s.deficit <= 0);
-  const totalUnpaidAmount = unpaidList.reduce((sum, s) => sum + s.deficit, 0);
-  const totalFundBalance = (transactions || []).reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
+  const totalUnpaidAmount = roundBaht(unpaidList.reduce((sum, s) => sum + toAmount(s.deficit), 0));
+  const totalFundBalance = roundBaht((transactions || []).reduce((sum, t) => sum + toAmount(t.amount), 0));
   const targetWeekLabel = memberStatuses[0]?.targetWeekData?.label || (isPrevious ? "อาทิตย์ก่อน" : "รอบปัจจุบัน");
 
   if (unpaidList.length === 0) {
@@ -303,12 +293,10 @@ export function createClientOverdueEmbed(
       ? ` (@${s.member.discordUsername})`
       : "";
     const realName = s.member.name && s.member.name !== s.member.nickname ? ` (${s.member.name})` : "";
-    const fineText = s.totalLateFee > 0
-      ? ` *(รวมค่าปรับ +฿${s.totalLateFee.toLocaleString("th-TH")})*`
-      : s.isLateFeeWaived
-      ? ` *(🛡️ ละเว้นค่าปรับ)*`
-      : "";
-    return `${idx + 1}. 🔴 **${s.member.nickname}**${discordTag}${realName}: **ค้างจ่าย ฿${s.deficit.toLocaleString("th-TH")}**${fineText}`;
+    const labelText = s.totalLateFee > 0 ? "ค้างจ่าย" : "ค้าง";
+    const fineText = s.totalLateFee > 0 ? ` *(รวมค่าปรับ +฿${s.totalLateFee.toLocaleString("th-TH")})*` : "";
+    const paidText = s.rawPaid > 0 ? ` • จ่ายแล้ว ฿${s.rawPaid.toLocaleString("th-TH")}` : "";
+    return `${idx + 1}. 🔴 **${s.member.nickname}**${discordTag}${realName}: **${labelText} ฿${s.deficit.toLocaleString("th-TH")}**${fineText}${paidText}`;
   });
 
   // Format list of paid members
@@ -319,8 +307,7 @@ export function createClientOverdueEmbed(
       ? ` (@${s.member.discordUsername})`
       : "";
     const realName = s.member.name && s.member.name !== s.member.nickname ? ` (${s.member.name})` : "";
-    const paidInfo = s.rawPaid > 0 ? ` (โอนแล้ว ฿${s.rawPaid.toLocaleString("th-TH")})` : "";
-    return `${idx + 1}. 🟢 **${s.member.nickname}**${discordTag}${realName}: ครบถ้วน${paidInfo}`;
+    return `${idx + 1}. 🟢 **${s.member.nickname}**${discordTag}${realName}: ครบถ้วน (฿${s.rawPaid.toLocaleString("th-TH")})`;
   });
 
   // Handle Discord 1024 char field limits by splitting lines into fields if necessary

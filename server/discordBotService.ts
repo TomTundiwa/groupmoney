@@ -1,7 +1,7 @@
 import { Client, GatewayIntentBits } from "discord.js";
 import { db } from "../src/lib/firebase";
 import { collection, getDocs, query, where, doc, getDoc, updateDoc, deleteField } from "firebase/firestore";
-import { calculateMemberCarryover, getMondayOfDate, parseTxDateTime, toBangkokDate } from "../src/lib/carryover";
+import { calculateMemberCarryover, getMondayOfDate, parseTxDateTime, roundBaht, toAmount } from "../src/lib/carryover";
 import { Group, Member, Transaction } from "../src/types";
 
 export interface DiscordEmbed {
@@ -54,9 +54,7 @@ export function buildCheckEmbed(
     group.createdAt,
     lateFeePerWeek,
     members[0].initialCarryover || 0,
-    members[0].customLateFee,
-    group.lateFeeGraceWeeks || 0,
-    members[0].customLateFeeGraceWeeks
+    members[0].customLateFee
   );
 
   if (isPrevious && firstMemberCalc.weeksHistory.length < 2) {
@@ -87,9 +85,7 @@ export function buildCheckEmbed(
       group.createdAt,
       lateFeePerWeek,
       member.initialCarryover || 0,
-      member.customLateFee,
-      group.lateFeeGraceWeeks || 0,
-      member.customLateFeeGraceWeeks
+      member.customLateFee
     );
 
     const weeksCount = calc.weeksHistory.length;
@@ -98,26 +94,20 @@ export function buildCheckEmbed(
     let deficit = 0;
     let isPaidFully = false;
     let rawPaid = 0;
-    let available = 0;
-    let carriedOut = 0;
     let totalLateFee = 0;
 
     if (isPrevious && weeksCount >= 2) {
       targetWeekData = calc.weeksHistory[weeksCount - 2];
-      deficit = targetWeekData.deficit || 0;
+      deficit = roundBaht(targetWeekData.deficit || 0);
       isPaidFully = targetWeekData.isPaidFully && deficit <= 0;
-      rawPaid = targetWeekData.rawPaid || 0;
-      available = targetWeekData.available || 0;
-      carriedOut = targetWeekData.carriedOut || 0;
-      totalLateFee = targetWeekData.lateFee || 0;
+      rawPaid = roundBaht(targetWeekData.rawPaid || 0);
+      totalLateFee = roundBaht(targetWeekData.lateFee || 0);
     } else {
       targetWeekData = calc.weeksHistory[weeksCount - 1];
-      deficit = calc.currentWeekStatus.deficit || 0;
+      deficit = roundBaht(calc.currentWeekStatus.deficit || 0);
       isPaidFully = calc.currentWeekStatus.isPaidFully && deficit <= 0;
-      rawPaid = calc.currentWeekStatus.rawPaidThisWeek || 0;
-      available = calc.currentWeekStatus.available || 0;
-      carriedOut = calc.currentWeekStatus.carriedOut || 0;
-      totalLateFee = calc.currentWeekStatus.lateFeeThisWeek || 0;
+      rawPaid = roundBaht(calc.currentWeekStatus.rawPaidThisWeek || 0);
+      totalLateFee = roundBaht(calc.currentWeekStatus.lateFeeThisWeek || 0);
     }
 
     return {
@@ -127,8 +117,6 @@ export function buildCheckEmbed(
       deficit,
       isPaidFully,
       rawPaid,
-      available,
-      carriedOut,
       totalLateFee,
     };
   });
@@ -136,11 +124,11 @@ export function buildCheckEmbed(
   const unpaidList = memberStatuses.filter((s) => !s.isPaidFully || s.deficit > 0);
   const paidList = memberStatuses.filter((s) => s.isPaidFully && s.deficit <= 0);
 
-  const totalUnpaidAmount = unpaidList.reduce((sum, s) => sum + s.deficit, 0);
-  const totalLateFeeAmount = unpaidList.reduce((sum, s) => sum + s.totalLateFee, 0);
-  const totalPaidThisPeriod = memberStatuses.reduce((sum, s) => sum + (s.rawPaid || 0), 0);
-  const totalFundBalance = (transactions || []).reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
-  const groupTotalTarget = targetPerMember * (members.length || 1);
+  const totalUnpaidAmount = roundBaht(unpaidList.reduce((sum, s) => sum + toAmount(s.deficit), 0));
+  const totalLateFeeAmount = roundBaht(unpaidList.reduce((sum, s) => sum + toAmount(s.totalLateFee), 0));
+  const totalPaidThisPeriod = roundBaht(memberStatuses.reduce((sum, s) => sum + toAmount(s.rawPaid), 0));
+  const totalFundBalance = roundBaht((transactions || []).reduce((sum, t) => sum + toAmount(t.amount), 0));
+  const groupTotalTarget = roundBaht(targetPerMember * (members.length || 1));
   const targetWeekLabel = memberStatuses[0]?.targetWeekData?.label || (isPrevious ? "อาทิตย์ก่อน" : "รอบปัจจุบัน");
   const targetCycleLabel = memberStatuses[0]?.targetWeekData?.cycleLabel;
 
@@ -158,8 +146,8 @@ export function buildCheckEmbed(
           : (s.member.discordUsername ? ` (@${s.member.discordUsername})` : "");
         const namePart = s.member.name && s.member.name !== s.member.nickname ? ` (${s.member.name})` : "";
         const labelText = s.totalLateFee > 0 ? "ค้างจ่าย" : "ค้าง";
-        const fineText = s.totalLateFee > 0 ? ` (รวมค่าปรับ +฿${formatBaht(s.totalLateFee)})` : "";
-        const paidText = s.rawPaid > 0 ? ` • โอนแล้ว ฿${formatBaht(s.rawPaid)}` : "";
+        const fineText = s.totalLateFee > 0 ? ` *(รวมค่าปรับ +฿${formatBaht(s.totalLateFee)})*` : "";
+        const paidText = s.rawPaid > 0 ? ` • จ่ายแล้ว ฿${formatBaht(s.rawPaid)}` : "";
         return `${idx + 1}. 🔴 **${s.member.nickname}**${discordPart}${namePart}: **${labelText} ฿${formatBaht(s.deficit)}**${fineText}${paidText}`;
       })
       .join("\n");
@@ -175,8 +163,7 @@ export function buildCheckEmbed(
         const discordPart = s.member.discordUserId
           ? ` <@${s.member.discordUserId}>`
           : (s.member.discordUsername ? ` (@${s.member.discordUsername})` : "");
-        const bonusPart = s.carriedOut > 0 ? ` *(ทบเกิน +฿${formatBaht(s.carriedOut)})*` : "";
-        return `${idx + 1}. 🟢 **${s.member.nickname}**${discordPart}: ครบถ้วน (โอนแล้ว ฿${formatBaht(s.rawPaid)}${bonusPart})`;
+        return `${idx + 1}. 🟢 **${s.member.nickname}**${discordPart}: ครบถ้วน (฿${formatBaht(s.rawPaid)})`;
       })
       .join("\n");
   }
@@ -227,7 +214,7 @@ export function buildCheckEmbed(
       },
       {
         name: "🔴 ยอดค้างชำระรวม",
-        value: `**฿${formatBaht(totalUnpaidAmount)}** (${unpaidList.length} คน${totalLateFeeAmount > 0 ? ` • ค่าปรับ ฿${formatBaht(totalLateFeeAmount)}` : ""})`,
+        value: `**฿${formatBaht(totalUnpaidAmount)}** (${unpaidList.length} คน${totalLateFeeAmount > 0 ? ` • ค่าปรับรอบนี้ ฿${formatBaht(totalLateFeeAmount)}` : ""})`,
         inline: true,
       },
       {
@@ -277,9 +264,7 @@ export function buildOverdueEmbed(
       group.createdAt,
       lateFeePerWeek,
       member.initialCarryover || 0,
-      member.customLateFee,
-      group.lateFeeGraceWeeks || 0,
-      member.customLateFeeGraceWeeks
+      member.customLateFee
     );
 
     const weeksCount = calc.weeksHistory.length;
@@ -291,21 +276,17 @@ export function buildOverdueEmbed(
 
     if (isPrevious && weeksCount >= 2) {
       targetWeekData = calc.weeksHistory[weeksCount - 2];
-      deficit = targetWeekData.deficit || 0;
+      deficit = roundBaht(targetWeekData.deficit || 0);
       isPaidFully = targetWeekData.isPaidFully && deficit <= 0;
-      rawPaid = targetWeekData.rawPaid || 0;
-      totalLateFee = targetWeekData.lateFee || 0;
+      rawPaid = roundBaht(targetWeekData.rawPaid || 0);
+      totalLateFee = roundBaht(targetWeekData.lateFee || 0);
     } else {
       targetWeekData = calc.weeksHistory[weeksCount - 1];
-      deficit = calc.currentWeekStatus.deficit || 0;
+      deficit = roundBaht(calc.currentWeekStatus.deficit || 0);
       isPaidFully = calc.currentWeekStatus.isPaidFully && deficit <= 0;
-      rawPaid = calc.currentWeekStatus.rawPaidThisWeek || 0;
-      totalLateFee = calc.currentWeekStatus.lateFeeThisWeek || 0;
+      rawPaid = roundBaht(calc.currentWeekStatus.rawPaidThisWeek || 0);
+      totalLateFee = roundBaht(calc.currentWeekStatus.lateFeeThisWeek || 0);
     }
-
-    const isLateFeeWaived = isPrevious && weeksCount >= 2
-      ? Boolean(targetWeekData?.isLateFeeWaived)
-      : Boolean(calc.currentWeekStatus.isLateFeeWaived);
 
     return {
       member,
@@ -313,15 +294,14 @@ export function buildOverdueEmbed(
       isPaidFully,
       rawPaid,
       totalLateFee,
-      isLateFeeWaived,
       targetWeekData,
     };
   });
 
   const unpaidList = memberStatuses.filter((s) => !s.isPaidFully || s.deficit > 0);
   const paidList = memberStatuses.filter((s) => s.isPaidFully && s.deficit <= 0);
-  const totalUnpaidAmount = unpaidList.reduce((sum, s) => sum + s.deficit, 0);
-  const totalFundBalance = (transactions || []).reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
+  const totalUnpaidAmount = roundBaht(unpaidList.reduce((sum, s) => sum + toAmount(s.deficit), 0));
+  const totalFundBalance = roundBaht((transactions || []).reduce((sum, t) => sum + toAmount(t.amount), 0));
   const targetWeekLabel = memberStatuses[0]?.targetWeekData?.label || (isPrevious ? "อาทิตย์ก่อน" : "รอบปัจจุบัน");
 
   if (unpaidList.length === 0) {
@@ -371,12 +351,10 @@ export function buildOverdueEmbed(
       ? ` (@${s.member.discordUsername})`
       : "";
     const realName = s.member.name && s.member.name !== s.member.nickname ? ` (${s.member.name})` : "";
-    const fineText = s.totalLateFee > 0
-      ? ` *(รวมค่าปรับ +฿${formatBaht(s.totalLateFee)})*`
-      : s.isLateFeeWaived
-      ? ` *(🛡️ ละเว้นค่าปรับ)*`
-      : "";
-    return `${idx + 1}. 🔴 **${s.member.nickname}**${discordTag}${realName}: **ค้างจ่าย ฿${formatBaht(s.deficit)}**${fineText}`;
+    const labelText = s.totalLateFee > 0 ? "ค้างจ่าย" : "ค้าง";
+    const fineText = s.totalLateFee > 0 ? ` *(รวมค่าปรับ +฿${formatBaht(s.totalLateFee)})*` : "";
+    const paidText = s.rawPaid > 0 ? ` • จ่ายแล้ว ฿${formatBaht(s.rawPaid)}` : "";
+    return `${idx + 1}. 🔴 **${s.member.nickname}**${discordTag}${realName}: **${labelText} ฿${formatBaht(s.deficit)}**${fineText}${paidText}`;
   });
 
   // Format list of paid members
@@ -387,8 +365,7 @@ export function buildOverdueEmbed(
       ? ` (@${s.member.discordUsername})`
       : "";
     const realName = s.member.name && s.member.name !== s.member.nickname ? ` (${s.member.name})` : "";
-    const paidInfo = s.rawPaid > 0 ? ` (โอนแล้ว ฿${formatBaht(s.rawPaid)})` : "";
-    return `${idx + 1}. 🟢 **${s.member.nickname}**${discordTag}${realName}: ครบถ้วน${paidInfo}`;
+    return `${idx + 1}. 🟢 **${s.member.nickname}**${discordTag}${realName}: ครบถ้วน (฿${formatBaht(s.rawPaid)})`;
   });
 
   // Handle Discord 1024 char field limits by splitting lines into fields if necessary
@@ -471,21 +448,39 @@ export function buildBalanceEmbed(
   members: Member[],
   transactions: Transaction[]
 ): DiscordEmbed {
-  const targetPerMember = group.targetAmountPerMember || 0;
-  const groupTotalTarget = targetPerMember * (members.length || 1);
+  const targetPerMember = roundBaht(toAmount(group.targetAmountPerMember));
+  const groupTotalTarget = roundBaht(targetPerMember * members.length);
 
   // Total collected all time
-  const totalAllTime = transactions.reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
-  const progressPercent = groupTotalTarget > 0 ? Math.round((totalAllTime / groupTotalTarget) * 100) : 0;
+  const totalAllTime = roundBaht(transactions.reduce((sum, t) => sum + toAmount(t.amount), 0));
 
-  // Current week transactions (cut off every Monday at 00:00:00)
+  // Weekly progress aligned with Header.tsx
+  const weeklyProgressCollected = roundBaht(
+    members.reduce((sum, member) => {
+      const calc = calculateMemberCarryover(
+        member.id,
+        transactions,
+        targetPerMember,
+        group.createdAt,
+        group.lateFeePerWeek || 0,
+        member.initialCarryover || 0,
+        member.customLateFee
+      );
+      return sum + Math.min(targetPerMember, Math.max(0, calc.currentWeekStatus.available));
+    }, 0)
+  );
+  const progressPercent = groupTotalTarget > 0
+    ? Math.min(100, Math.round((weeklyProgressCollected / groupTotalTarget) * 100))
+    : 0;
+
+  // Current week transactions (cut off every Monday at 00:00:00 Bangkok time)
   const currentWeekStart = getMondayOfDate(new Date());
 
   const thisWeekTxs = transactions.filter((t) => {
     const txDate = parseTxDateTime(t);
-    return txDate >= currentWeekStart;
+    return txDate.getTime() >= currentWeekStart.getTime();
   });
-  const totalThisWeek = thisWeekTxs.reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
+  const totalThisWeek = roundBaht(thisWeekTxs.reduce((sum, t) => sum + toAmount(t.amount), 0));
 
   // Recent 3 transactions
   const sortedTxs = [...transactions].sort((a, b) => {
@@ -515,8 +510,8 @@ export function buildBalanceEmbed(
         inline: true,
       },
       {
-        name: "🎯 เป้าหมายรวมของก๊วน",
-        value: `**฿${formatBaht(groupTotalTarget)}** (${progressPercent}%)`,
+        name: "🎯 เป้าหมายรวมของก๊วน/สัปดาห์",
+        value: `**฿${formatBaht(groupTotalTarget)}** (คืบหน้าสัปดาห์นี้ ${progressPercent}%)`,
         inline: true,
       },
       {
@@ -560,21 +555,19 @@ export function buildMemberPersonalStatusEmbed(
     group.createdAt,
     lateFeePerWeek,
     member.initialCarryover || 0,
-    member.customLateFee,
-    group.lateFeeGraceWeeks || 0,
-    member.customLateFeeGraceWeeks
+    member.customLateFee
   );
 
   const curStatus = calc.currentWeekStatus;
-  const deficit = curStatus.deficit || 0;
-  const rawPaid = curStatus.rawPaidThisWeek || 0;
+  const deficit = roundBaht(curStatus.deficit || 0);
+  const rawPaid = roundBaht(curStatus.rawPaidThisWeek || 0);
+  const carriedIn = roundBaht(curStatus.carriedIn || 0);
   const isPaidFully = curStatus.isPaidFully && deficit <= 0;
-  const totalFine = curStatus.lateFeeThisWeek || 0;
-  const carriedOut = curStatus.carriedOut || 0;
+  const totalFine = roundBaht(curStatus.totalLateFeeInDeficit ?? curStatus.lateFeeThisWeek ?? 0);
 
   // Member's all-time transactions
   const memberTxs = transactions.filter((t) => t.memberId === member.id);
-  const totalAllTimePaid = memberTxs.reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
+  const totalAllTimePaid = roundBaht(memberTxs.reduce((sum, t) => sum + toAmount(t.amount), 0));
 
   const statusColor = isPaidFully ? 0x10B981 : 0xEF4444;
   const statusBadge = isPaidFully ? "🟢 โอนครบถ้วนแล้ว" : "🔴 ยังค้างชำระ";
@@ -596,9 +589,18 @@ export function buildMemberPersonalStatusEmbed(
       },
       {
         name: "💸 โอนแล้วสัปดาห์นี้",
-        value: `**฿${formatBaht(rawPaid)}**${carriedOut > 0 ? ` *(ทบเกิน +฿${formatBaht(carriedOut)})*` : ""}`,
+        value: `**฿${formatBaht(rawPaid)}**`,
         inline: true,
       },
+      ...(carriedIn !== 0
+        ? [
+            {
+              name: carriedIn > 0 ? "💎 เงินทบยกมา" : "📌 ค้างยกมาจากรอบก่อน",
+              value: carriedIn > 0 ? `+฿${formatBaht(carriedIn)}` : `-฿${formatBaht(Math.abs(carriedIn))}`,
+              inline: true,
+            },
+          ]
+        : []),
       {
         name: "⚠️ ยอดค้างชำระสุทธิ",
         value: deficit > 0 ? `**฿${formatBaht(deficit)}**` : "฿0 (ไม่มีหนี้ค้าง)",
@@ -607,7 +609,7 @@ export function buildMemberPersonalStatusEmbed(
       ...(totalFine > 0
         ? [
             {
-              name: "🚨 ค่าปรับรวม",
+              name: "🚨 ค่าปรับรวมในยอดค้าง",
               value: `**฿${formatBaht(totalFine)}**`,
               inline: true,
             },

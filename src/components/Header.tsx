@@ -1,8 +1,8 @@
 import React, { useState, useMemo } from "react";
 import { Group, Member, Transaction } from "../types";
-import { Plus, Users, Landmark, PiggyBank, Target, ChevronDown, Lock, Unlock, ShieldAlert, ShieldCheck, Trash2, Key, Copy, Check, Smartphone, RefreshCw, Laptop, Settings, Crown, Edit2, Sparkles, DollarSign, Radio, Bot, BellRing, Palette, Sun, Moon } from "lucide-react";
+import { Plus, Users, Landmark, PiggyBank, Target, ChevronDown, Lock, Unlock, ShieldAlert, ShieldCheck, Trash2, Key, Copy, Check, Smartphone, RefreshCw, Settings, Crown, Edit2, Sparkles, DollarSign, Radio, Bot, BellRing, Palette, Sun, Moon } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
-import { calculateMemberCarryover } from "../lib/carryover";
+import { calculateMemberCarryover, roundBaht, toAmount } from "../lib/carryover";
 import ThemeSelectorModal, { AppTheme, THEME_OPTIONS } from "./ThemeSelectorModal";
 
 interface HeaderProps {
@@ -10,7 +10,7 @@ interface HeaderProps {
   activeGroupId: string;
   onGroupChange: (groupId: string) => void;
   onAddGroup: (name: string, targetPerPerson: number, description?: string, passcode?: string) => Promise<{ success: boolean; error?: string }> | { success: boolean; error?: string };
-  onJoinGroupWithPasscode?: (passcode: string) => { success: boolean; groupName?: string; error?: string };
+  onJoinGroupWithPasscode?: (passcode: string, targetGroupId?: string) => Promise<{ success: boolean; groupName?: string; error?: string }> | { success: boolean; groupName?: string; error?: string };
   members: Member[];
   transactions: Transaction[];
   isLeader: boolean;
@@ -116,13 +116,14 @@ export default function Header({
 
   // Join group states
   const [showJoinModal, setShowJoinModal] = useState(false);
+  const [joinTargetGroup, setJoinTargetGroup] = useState<Group | null>(null);
   const [joinPasscode, setJoinPasscode] = useState("");
   const [joinError, setJoinError] = useState("");
   const [joinSuccess, setJoinSuccess] = useState("");
+  const [joinLoading, setJoinLoading] = useState(false);
 
   // Copy passcode state
   const [copiedPasscode, setCopiedPasscode] = useState(false);
-
 
   const activeGroup = groups.find((g) => g.id === activeGroupId);
 
@@ -142,22 +143,33 @@ export default function Header({
     }
   };
 
-  const handleJoinGroupSubmit = (e: React.FormEvent) => {
+  const handleJoinGroupSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!joinPasscode.trim()) return;
+    const cleanPass = joinPasscode.trim();
+    if (!cleanPass) return;
+    setJoinLoading(true);
+    setJoinError("");
     if (onJoinGroupWithPasscode) {
-      const result = onJoinGroupWithPasscode(joinPasscode);
-      if (result.success) {
-        setJoinSuccess(result.groupName || "สำเร็จ");
-        setJoinError("");
-        setTimeout(() => {
-          setShowJoinModal(false);
+      try {
+        const result = await onJoinGroupWithPasscode(cleanPass, joinTargetGroup?.id);
+        if (result && result.success) {
+          setJoinSuccess(result.groupName || joinTargetGroup?.name || "สำเร็จ");
+          setJoinError("");
+          setTimeout(() => {
+            setShowJoinModal(false);
+            setJoinSuccess("");
+            setJoinPasscode("");
+            setJoinTargetGroup(null);
+          }, 1200);
+        } else {
+          setJoinError(result?.error || "รหัสผ่านไม่ถูกต้อง หรือไม่พบกลุ่มนี้");
           setJoinSuccess("");
-          setJoinPasscode("");
-        }, 1500);
-      } else {
-        setJoinError(result.error || "ไม่สามารถเข้าร่วมกลุ่มได้");
+        }
+      } catch (err: any) {
+        setJoinError("เกิดข้อผิดพลาดในการตรวจสอบรหัสผ่าน กรุณาลองใหม่อีกครั้ง");
         setJoinSuccess("");
+      } finally {
+        setJoinLoading(false);
       }
     }
   };
@@ -182,9 +194,9 @@ export default function Header({
     }
   };
 
-  const targetPerPerson = activeGroup?.targetAmountPerMember || 0;
+  const targetPerPerson = roundBaht(toAmount(activeGroup?.targetAmountPerMember));
   const totalMembers = members.length;
-  const totalTarget = totalMembers * targetPerPerson;
+  const totalTarget = roundBaht(totalMembers * targetPerPerson);
 
   // Calculate detailed stats for each individual member
   const memberStatsList = useMemo(() => {
@@ -196,9 +208,7 @@ export default function Header({
         activeGroup?.createdAt || new Date().toISOString(),
         activeGroup?.lateFeePerWeek || 0,
         member.initialCarryover || 0,
-        member.customLateFee,
-        activeGroup?.lateFeeGraceWeeks || 0,
-        member.customLateFeeGraceWeeks
+        member.customLateFee
       );
       return {
         member,
@@ -212,11 +222,13 @@ export default function Header({
 
   // Total collected referenced by summing all members' individual paid amounts (+ unlinked transactions if any)
   const totalCollected = useMemo(() => {
-    const fromMembers = memberStatsList.reduce((sum, m) => sum + m.totalPaid, 0);
-    const unlinked = transactions
-      .filter((t) => !members.some((m) => m.id === t.memberId))
-      .reduce((sum, t) => sum + t.amount, 0);
-    return fromMembers + unlinked;
+    const fromMembers = roundBaht(memberStatsList.reduce((sum, m) => sum + toAmount(m.totalPaid), 0));
+    const unlinked = roundBaht(
+      transactions
+        .filter((t) => !members.some((m) => m.id === t.memberId))
+        .reduce((sum, t) => sum + toAmount(t.amount), 0)
+    );
+    return roundBaht(fromMembers + unlinked);
   }, [memberStatsList, transactions, members]);
 
   // Group members payment tracking: members who have paid fully for the current week
@@ -226,11 +238,13 @@ export default function Header({
 
   // Progress percent based on everyone's contributions towards the group target for current week
   const currentWeekProgressCollected = useMemo(() => {
-    return memberStatsList.reduce((sum, m) => sum + Math.min(targetPerPerson, Math.max(0, m.available)), 0);
+    return roundBaht(
+      memberStatsList.reduce((sum, m) => sum + Math.min(targetPerPerson, Math.max(0, m.available)), 0)
+    );
   }, [memberStatsList, targetPerPerson]);
 
-  const progressPercent = totalTarget > 0 
-    ? Math.min(Math.round((currentWeekProgressCollected / totalTarget) * 100), 100) 
+  const progressPercent = totalTarget > 0
+    ? Math.min(Math.round((currentWeekProgressCollected / totalTarget) * 100), 100)
     : 0;
 
   return (
@@ -443,7 +457,9 @@ export default function Header({
                                   onGroupChange(g.id);
                                   setShowSelector(false);
                                 } else {
-                                  setJoinPasscode(g.passcode || "");
+                                  setJoinTargetGroup(g);
+                                  setJoinPasscode("");
+                                  setJoinError("");
                                   setShowJoinModal(true);
                                   setShowSelector(false);
                                 }
@@ -485,10 +501,13 @@ export default function Header({
                     <div className="border-t border-slate-700/50 mt-2 pt-2">
                       <button
                         onClick={() => {
+                          setJoinTargetGroup(null);
+                          setJoinPasscode("");
+                          setJoinError("");
                           setShowJoinModal(true);
                           setShowSelector(false);
                         }}
-                        className="w-full flex items-center justify-center gap-1.5 py-2 px-3 text-xs font-bold text-emerald-400 hover:text-emerald-300 bg-emerald-500/5 hover:bg-emerald-500/10 border border-emerald-500/10 hover:border-emerald-500/20 rounded-xl transition"
+                        className="w-full flex items-center justify-center gap-1.5 py-2 px-3 text-xs font-bold text-emerald-400 hover:text-emerald-300 bg-emerald-500/5 hover:bg-emerald-500/10 border border-emerald-500/10 hover:border-emerald-500/20 rounded-xl transition cursor-pointer"
                       >
                         <Key className="w-3.5 h-3.5 text-emerald-400" />
                         <span>เข้าร่วมกลุ่มด้วยรหัสผ่าน</span>
@@ -693,12 +712,16 @@ export default function Header({
               className="bg-slate-800 border border-slate-700 rounded-3xl w-full max-w-sm p-6 shadow-2xl text-slate-100"
             >
               <div className="flex items-center gap-3 mb-4 text-emerald-400">
-                <div className="p-3 bg-emerald-500/10 rounded-2xl border border-emerald-500/15">
+                <div className="p-3 bg-emerald-500/10 rounded-2xl border border-emerald-500/15 shrink-0">
                   <Key className="w-6 h-6" />
                 </div>
-                <div>
-                  <h3 className="text-lg font-bold font-sans">เข้าร่วมกลุ่มด้วยรหัสผ่าน</h3>
-                  <p className="text-[11px] text-slate-400 font-mono mt-0.5">UNLOCK SECRET GROUP</p>
+                <div className="min-w-0">
+                  <h3 className="text-base sm:text-lg font-bold font-sans truncate">
+                    {joinTargetGroup ? `ปลดล็อกก๊วน "${joinTargetGroup.name}"` : "เข้าร่วมกลุ่มด้วยรหัสผ่าน"}
+                  </h3>
+                  <p className="text-[11px] text-slate-400 font-mono mt-0.5">
+                    {joinTargetGroup ? "ENTER GROUP PASSCODE" : "UNLOCK SECRET GROUP"}
+                  </p>
                 </div>
               </div>
 
@@ -715,7 +738,9 @@ export default function Header({
               ) : (
                 <form onSubmit={handleJoinGroupSubmit} className="space-y-4 font-sans">
                   <p className="text-xs text-slate-300 font-sans leading-relaxed">
-                    ป้อนรหัสผ่านที่ได้รับจากเพื่อนเพื่อค้นหาและเข้าร่วมกลุ่มก๊วนเก็บเงิน
+                    {joinTargetGroup
+                      ? `กรุณาป้อนรหัสผ่านที่หัวหน้ากลุ่มตั้งไว้ เพื่อเข้าดูก๊วน "${joinTargetGroup.name}"`
+                      : "ป้อนรหัสผ่านเข้ากลุ่ม หรือรหัสแอดมินหัวหน้ากลุ่มที่ได้รับจากเพื่อนเพื่อค้นหาและเข้าร่วมก๊วน"}
                   </p>
                   <div>
                     <input
@@ -723,14 +748,14 @@ export default function Header({
                       required
                       value={joinPasscode}
                       onChange={(e) => setJoinPasscode(e.target.value)}
-                      placeholder="ป้อนรหัสผ่านเข้ากลุ่ม"
-                      className="w-full px-4 py-3 bg-slate-900 border border-slate-700 rounded-xl text-center text-lg font-mono tracking-wider focus:outline-none focus:border-emerald-500 text-slate-100 transition"
+                      placeholder={joinTargetGroup ? `เช่น รหัสผ่านของก๊วน ${joinTargetGroup.name}` : "ป้อนรหัสผ่านเข้ากลุ่ม หรือรหัสหัวหน้าก๊วน"}
+                      className="w-full px-4 py-3 bg-slate-900 border border-slate-700 rounded-xl text-center text-lg font-mono tracking-wider focus:outline-none focus:border-emerald-500 text-slate-100 transition shadow-inner"
                       autoFocus
                     />
                   </div>
 
                   {joinError && (
-                    <p className="text-[11px] text-rose-400 font-sans text-center">
+                    <p className="text-[11px] text-rose-400 font-sans text-center bg-rose-500/10 border border-rose-500/20 py-1.5 px-2.5 rounded-lg">
                       ⚠️ {joinError}
                     </p>
                   )}
@@ -738,20 +763,33 @@ export default function Header({
                   <div className="flex items-center justify-end gap-3 pt-2">
                     <button
                       type="button"
+                      disabled={joinLoading}
                       onClick={() => {
                         setShowJoinModal(false);
                         setJoinError("");
                         setJoinPasscode("");
+                        setJoinTargetGroup(null);
                       }}
-                      className="px-4 py-2 text-slate-400 hover:text-slate-200 transition text-sm font-medium"
+                      className="px-4 py-2 text-slate-400 hover:text-slate-200 transition text-sm font-medium cursor-pointer"
                     >
                       ยกเลิก
                     </button>
                     <button
                       type="submit"
-                      className="px-5 py-2.5 bg-emerald-500 hover:bg-emerald-400 text-slate-950 rounded-xl font-bold text-sm transition"
+                      disabled={joinLoading || !joinPasscode.trim()}
+                      className="px-5 py-2.5 bg-emerald-500 hover:bg-emerald-400 text-slate-950 rounded-xl font-bold text-sm transition cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
                     >
-                      ค้นหา &amp; เข้าร่วม
+                      {joinLoading ? (
+                        <>
+                          <div className="w-4 h-4 border-2 border-slate-950/30 border-t-slate-950 rounded-full animate-spin" />
+                          <span>กำลังตรวจสอบ...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Key className="w-4 h-4" />
+                          <span>{joinTargetGroup ? "ยืนยันรหัสผ่าน" : "ค้นหา & เข้าร่วม"}</span>
+                        </>
+                      )}
                     </button>
                   </div>
                 </form>

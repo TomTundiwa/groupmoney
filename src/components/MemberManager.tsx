@@ -1,8 +1,8 @@
 import React, { useState } from "react";
 import { Member, Transaction } from "../types";
-import { Users, Plus, Search, ChevronRight, UserCheck, AlertTriangle, Sparkles, Trash2, Lock, Edit2, Check, X, Calendar, Clock, Landmark, CreditCard, Info, Award, ArrowRightLeft, Coins, History, FileImage, BellRing, ShieldCheck, ShieldAlert, LayoutGrid, List, AppWindow } from "lucide-react";
+import { Users, Plus, Search, ChevronRight, UserCheck, AlertTriangle, Sparkles, Trash2, Lock, Edit2, Check, X, Calendar, Clock, Landmark, CreditCard, Info, Award, ArrowRightLeft, Coins, History, FileImage, BellRing, ShieldAlert, LayoutGrid, List, AppWindow } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
-import { calculateMemberCarryover, MemberCarryoverResult } from "../lib/carryover";
+import { calculateMemberCarryover, MemberCarryoverResult, roundBaht, toAmount } from "../lib/carryover";
 import SlipImageViewerModal from "./SlipImageViewerModal";
 
 interface MemberManagerProps {
@@ -10,7 +10,6 @@ interface MemberManagerProps {
   transactions: Transaction[];
   targetAmountPerMember: number;
   lateFeePerWeek?: number;
-  lateFeeGraceWeeks?: number;
   lateFeeNote?: string;
   groupCreatedAt: string;
   onAddMember: (name: string, nickname: string) => void;
@@ -26,7 +25,7 @@ interface MemberManagerProps {
     discordUsername?: string
   ) => void;
   onUpdateMemberCustomLateFee?: (memberId: string, customLateFee: number | undefined) => Promise<void> | void;
-  onUpdateLateFee?: (lateFeePerWeek: number, lateFeeNote: string, lateFeeGraceWeeks?: number) => void;
+  onUpdateLateFee?: (lateFeePerWeek: number, lateFeeNote: string) => void;
   onBroadcastOverdueToDiscord?: () => void;
   hasOverdueWebhook?: boolean;
   isLeader?: boolean;
@@ -41,7 +40,6 @@ export default function MemberManager({
   transactions,
   targetAmountPerMember,
   lateFeePerWeek = 0,
-  lateFeeGraceWeeks = 0,
   lateFeeNote = "",
   groupCreatedAt,
   onAddMember,
@@ -149,9 +147,7 @@ export default function MemberManager({
       groupCreatedAt,
       lateFeePerWeek,
       member.initialCarryover || 0,
-      member.customLateFee,
-      lateFeeGraceWeeks,
-      member.customLateFeeGraceWeeks
+      member.customLateFee
     );
     const memberTxs = transactions.filter((t) => t.memberId === member.id);
 
@@ -166,15 +162,22 @@ export default function MemberManager({
   });
 
   // Calculate sum of all members' finances
-  const totalAllMembersPaid = memberListWithStats.reduce((sum, m) => sum + m.totalPaid, 0);
+  const totalAllMembersPaid = roundBaht(memberListWithStats.reduce((sum, m) => sum + toAmount(m.totalPaid), 0));
+  const unlinkedPaid = roundBaht(
+    transactions
+      .filter((t) => !members.some((m) => m.id === t.memberId))
+      .reduce((sum, t) => sum + toAmount(t.amount), 0)
+  );
+  const totalGroupPaid = roundBaht(totalAllMembersPaid + unlinkedPaid);
   const fullyPaidMembersCount = memberListWithStats.filter((m) => m.isPaidFully).length;
-  const totalDeficitThisWeek = memberListWithStats.reduce((sum, m) => sum + m.carryover.currentWeekStatus.deficit, 0);
+  const totalDeficitThisWeek = roundBaht(memberListWithStats.reduce((sum, m) => sum + toAmount(m.carryover.currentWeekStatus.deficit), 0));
 
   const filteredMembers = memberListWithStats.filter((m) => {
     const term = searchTerm.toLowerCase();
     return (
       m.name.toLowerCase().includes(term) ||
-      m.nickname.toLowerCase().includes(term)
+      m.nickname.toLowerCase().includes(term) ||
+      (m.discordUsername && m.discordUsername.toLowerCase().includes(term))
     );
   });
 
@@ -306,14 +309,7 @@ export default function MemberManager({
               หากจ่ายช้าจะถูกปรับ{" "}
               <strong className="text-rose-400 font-mono font-bold">฿{lateFeePerWeek.toLocaleString("th-TH")}</strong>{" "}
               บาท/สัปดาห์
-              {lateFeeGraceWeeks > 0 ? (
-                <span className="text-emerald-300 ml-1.5 font-medium inline-flex items-center gap-1 bg-emerald-500/10 border border-emerald-500/20 px-2 py-0.5 rounded-md text-[11px]">
-                  <ShieldCheck className="w-3 h-3 text-emerald-400" />
-                  ละเว้น {lateFeeGraceWeeks} สัปดาห์แรกที่ค้าง
-                </span>
-              ) : (
-                <span className="text-slate-400 ml-1.5">(คิดค่าปรับอัตโนมัติทุกๆวันจันทร์ 00:00 น.)</span>
-              )}
+              <span className="text-slate-400 ml-1.5">(คิดค่าปรับอัตโนมัติทุกๆวันจันทร์ 00:00 น.)</span>
             </span>
           </div>
           {lateFeeNote && (
@@ -423,9 +419,16 @@ export default function MemberManager({
 
           {/* Aggregate sum badge for all members */}
           {members.length > 0 && (
-            <div className="hidden sm:flex items-center gap-2 text-[10px] font-mono text-slate-400 bg-slate-900/60 px-3 py-1.5 rounded-xl border border-slate-800">
+            <div
+              className="hidden sm:flex items-center gap-2 text-[10px] font-mono text-slate-400 bg-slate-900/60 px-3 py-1.5 rounded-xl border border-slate-800"
+              title={
+                unlinkedPaid !== 0
+                  ? `ยอดสมาชิก ฿${totalAllMembersPaid.toLocaleString("th-TH", { minimumFractionDigits: 2 })} + ปรับยอดกองกลาง/ไม่ระบุชื่อ ฿${unlinkedPaid.toLocaleString("th-TH", { minimumFractionDigits: 2 })}`
+                  : "ยอดโอนสะสมรวมทั้งหมดของกลุ่ม"
+              }
+            >
               <span>ยอดสะสม:</span>
-              <span className="text-emerald-400 font-bold">฿{totalAllMembersPaid.toLocaleString("th-TH", { minimumFractionDigits: 2 })}</span>
+              <span className="text-emerald-400 font-bold">฿{totalGroupPaid.toLocaleString("th-TH", { minimumFractionDigits: 2 })}</span>
             </div>
           )}
         </div>
@@ -567,8 +570,6 @@ export default function MemberManager({
                     ? "border-emerald-500/35 hover:border-emerald-500/70 bg-gradient-to-b from-slate-900 via-slate-900 to-emerald-950/25 hover:shadow-emerald-950/30"
                     : m.carryover.currentWeekStatus.lateFeeThisWeek > 0
                     ? "border-rose-500/35 hover:border-rose-500/70 bg-gradient-to-b from-slate-900 via-slate-900 to-rose-950/25 hover:shadow-rose-950/30"
-                    : m.carryover.currentWeekStatus.isLateFeeWaived
-                    ? "border-amber-500/35 hover:border-amber-500/70 bg-gradient-to-b from-slate-900 via-slate-900 to-amber-950/25 hover:shadow-amber-950/30"
                     : "border-slate-800 hover:border-slate-700 hover:shadow-slate-900/60"
                 }`}
                 title="คลิกเพื่อดูหน้าต่างข้อมูลสมาชิกและประวัติการโอนอย่างละเอียด"
@@ -590,10 +591,6 @@ export default function MemberManager({
                   ) : m.carryover.currentWeekStatus.lateFeeThisWeek > 0 ? (
                     <span className="text-[9px] font-sans font-bold text-rose-400 bg-rose-500/15 border border-rose-500/30 px-2 py-0.5 rounded-full flex items-center gap-0.5 shrink-0">
                       <AlertTriangle className="w-3 h-3 text-rose-400" /> ค้าง + ปรับ
-                    </span>
-                  ) : m.carryover.currentWeekStatus.isLateFeeWaived ? (
-                    <span className="text-[9px] font-sans font-bold text-teal-400 bg-teal-500/15 border border-teal-500/30 px-2 py-0.5 rounded-full flex items-center gap-0.5 shrink-0">
-                      <ShieldCheck className="w-3 h-3 text-teal-400" /> ยกเว้นค่าปรับ
                     </span>
                   ) : (
                     <span className="text-[9px] font-sans font-bold text-amber-400 bg-amber-500/10 border border-amber-500/25 px-2 py-0.5 rounded-full flex items-center gap-0.5 shrink-0">
@@ -656,12 +653,21 @@ export default function MemberManager({
 
                   {/* Financial Progress Box */}
                   <div className="bg-slate-950/60 p-2.5 rounded-xl border border-slate-800/80 space-y-1.5">
-                    <div className="flex items-center justify-between text-[11px] font-mono">
-                      <span className="text-slate-400">สัปดาห์นี้:</span>
-                      <span className={`font-bold ${m.isPaidFully ? "text-emerald-400" : "text-amber-300"}`}>
-                        ฿{m.carryover.currentWeekStatus.available.toLocaleString("th-TH")} / ฿{targetAmountPerMember.toLocaleString("th-TH")}
-                      </span>
-                    </div>
+                    {m.carryover.currentWeekStatus.carriedIn < 0 ? (
+                      <div className="flex items-center justify-between text-[11px] font-mono">
+                        <span className="text-slate-400 font-sans">โอนสัปดาห์นี้:</span>
+                        <span className={`font-bold ${m.isPaidFully ? "text-emerald-400" : "text-slate-200"}`}>
+                          ฿{m.carryover.currentWeekStatus.rawPaidThisWeek.toLocaleString("th-TH")} / ฿{targetAmountPerMember.toLocaleString("th-TH")}
+                        </span>
+                      </div>
+                    ) : (
+                      <div className="flex items-center justify-between text-[11px] font-mono">
+                        <span className="text-slate-400 font-sans">สัปดาห์นี้:</span>
+                        <span className={`font-bold ${m.isPaidFully ? "text-emerald-400" : "text-amber-300"}`}>
+                          ฿{m.carryover.currentWeekStatus.available.toLocaleString("th-TH")} / ฿{targetAmountPerMember.toLocaleString("th-TH")}
+                        </span>
+                      </div>
+                    )}
 
                     {/* Progress Bar */}
                     <div className="w-full bg-slate-800 rounded-full h-1.5 overflow-hidden">
@@ -669,7 +675,7 @@ export default function MemberManager({
                         className={`h-full transition-all duration-300 rounded-full ${
                           m.isPaidFully
                             ? "bg-emerald-400"
-                            : m.carryover.currentWeekStatus.available > 0
+                            : m.carryover.currentWeekStatus.available > 0 || m.carryover.currentWeekStatus.rawPaidThisWeek > 0
                             ? "bg-amber-400"
                             : "bg-slate-700"
                         }`}
@@ -679,26 +685,37 @@ export default function MemberManager({
                       />
                     </div>
 
+                    {m.carryover.currentWeekStatus.carriedIn > 0 && (
+                      <div className="flex items-center justify-between text-[9px] text-emerald-400/90 font-sans pt-0.5">
+                        <span>โอนจริง ฿{m.carryover.currentWeekStatus.rawPaidThisWeek.toLocaleString("th-TH")} + ทบมา:</span>
+                        <span className="font-mono">+฿{m.carryover.currentWeekStatus.carriedIn.toLocaleString("th-TH")}</span>
+                      </div>
+                    )}
+
+                    {m.carryover.currentWeekStatus.carriedIn < 0 && !m.isPaidFully && (
+                      <div className="flex items-center justify-between text-[9px] text-slate-400 font-sans pt-0.5">
+                        <span>ค้างยกมาจากสัปดาห์ก่อน:</span>
+                        <span className="font-mono text-rose-300">฿{Math.abs(m.carryover.currentWeekStatus.carriedIn).toLocaleString("th-TH")}</span>
+                      </div>
+                    )}
+
                     {/* Overdue / Fine detail text */}
                     {m.carryover.currentWeekStatus.lateFeeThisWeek > 0 && !m.isPaidFully ? (
-                      <div className="flex items-center justify-between text-[10px] text-rose-300 font-sans pt-0.5">
-                        <span>ค้างจ่ายรวมค่าปรับ:</span>
-                        <span className="font-bold text-rose-400 font-mono">
-                          ฿{m.carryover.currentWeekStatus.deficit.toLocaleString("th-TH")} (+฿{m.carryover.currentWeekStatus.lateFeeThisWeek})
-                        </span>
-                      </div>
-                    ) : m.carryover.currentWeekStatus.isLateFeeWaived && !m.isPaidFully ? (
-                      <div className="flex items-center justify-between text-[10px] text-teal-300 font-sans pt-0.5">
-                        <span className="flex items-center gap-1">
-                          <ShieldCheck className="w-3 h-3 text-teal-400" /> ละเว้นค่าปรับ:
-                        </span>
-                        <span className="font-bold text-amber-300 font-mono">
-                          ค้าง ฿{m.carryover.currentWeekStatus.deficit.toLocaleString("th-TH")}
-                        </span>
+                      <div className="space-y-0.5 pt-0.5">
+                        <div className="flex items-center justify-between text-[10px] text-rose-300 font-sans">
+                          <span>ค้างจ่ายรวมค่าปรับ:</span>
+                          <span className="font-bold text-rose-400 font-mono">
+                            ฿{m.carryover.currentWeekStatus.deficit.toLocaleString("th-TH")}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between text-[9px] text-rose-300/80 font-sans">
+                          <span>รวมค่าปรับรอบนี้:</span>
+                          <span className="font-mono">+฿{m.carryover.currentWeekStatus.lateFeeThisWeek.toLocaleString("th-TH")}</span>
+                        </div>
                       </div>
                     ) : !m.isPaidFully ? (
                       <div className="flex items-center justify-between text-[10px] text-amber-300 font-sans pt-0.5">
-                        <span>ยอดค้าง:</span>
+                        <span>ยอดค้างสุทธิ:</span>
                         <span className="font-bold font-mono">
                           ฿{m.carryover.currentWeekStatus.deficit.toLocaleString("th-TH")}
                         </span>
@@ -949,11 +966,21 @@ export default function MemberManager({
                         <p className="text-[10px] text-slate-500 truncate">({m.name})</p>
                       )}
                     </div>
-                    <div className="flex flex-col gap-0.5 mt-0.5">
-                      <p className="text-[10px] font-mono text-slate-400">
-                        สัปดาห์นี้: ฿{m.carryover.currentWeekStatus.available.toLocaleString("th-TH")} / ฿{targetAmountPerMember.toLocaleString("th-TH")}
-                      </p>
-                    </div>
+                    <p className="text-[10px] font-mono text-slate-400">
+                      {m.carryover.currentWeekStatus.carriedIn < 0 ? (
+                        <>
+                          โอนสัปดาห์นี้: ฿{m.carryover.currentWeekStatus.rawPaidThisWeek.toLocaleString("th-TH")} • ค้างยกมา ฿{Math.abs(m.carryover.currentWeekStatus.carriedIn).toLocaleString("th-TH")}
+                        </>
+                      ) : m.carryover.currentWeekStatus.carriedIn > 0 ? (
+                        <>
+                          สัปดาห์นี้: ฿{m.carryover.currentWeekStatus.available.toLocaleString("th-TH")} / ฿{targetAmountPerMember.toLocaleString("th-TH")} (โอน ฿{m.carryover.currentWeekStatus.rawPaidThisWeek.toLocaleString("th-TH")} + ทบ ฿{m.carryover.currentWeekStatus.carriedIn.toLocaleString("th-TH")})
+                        </>
+                      ) : (
+                        <>
+                          สัปดาห์นี้: ฿{m.carryover.currentWeekStatus.available.toLocaleString("th-TH")} / ฿{targetAmountPerMember.toLocaleString("th-TH")}
+                        </>
+                      )}
+                    </p>
                   </div>
                 </div>
 
@@ -971,17 +998,6 @@ export default function MemberManager({
                       </span>
                       <span className="text-[8px] text-rose-300 font-sans">
                         (รวมค่าปรับ +฿{m.carryover.currentWeekStatus.lateFeeThisWeek.toLocaleString("th-TH")})
-                      </span>
-                    </div>
-                  ) : m.carryover.currentWeekStatus.isLateFeeWaived && !m.isPaidFully ? (
-                    <div className="flex flex-col items-end gap-0.5">
-                      <span className="text-[9px] font-sans font-bold text-amber-400 bg-amber-500/15 border border-amber-500/30 px-2.5 py-0.5 rounded-full flex items-center gap-1">
-                        <AlertTriangle className="w-3 h-3 text-amber-400" />
-                        <span>ค้าง ฿{m.carryover.currentWeekStatus.deficit.toLocaleString("th-TH")}</span>
-                      </span>
-                      <span className="text-[8px] text-emerald-400 font-sans flex items-center gap-0.5">
-                        <ShieldCheck className="w-2.5 h-2.5 text-emerald-400" />
-                        <span>ละเว้นค่าปรับ (ค้างสัปดาห์ที่ {m.carryover.currentWeekStatus.overdueWeekNumber}/{m.carryover.currentWeekStatus.graceWeeks})</span>
                       </span>
                     </div>
                   ) : m.isPartial ? (
@@ -1017,7 +1033,6 @@ export default function MemberManager({
         </div>
       )}
 
-      )
       {/* Memory Hint Footnote */}
       <div className="mt-4 bg-emerald-500/5 border border-emerald-500/10 rounded-2xl p-3 flex items-start gap-2 text-[10px] text-slate-400 leading-relaxed font-sans">
         <Sparkles className="w-4 h-4 text-emerald-400 flex-shrink-0 mt-0.5" />
@@ -1117,7 +1132,7 @@ export default function MemberManager({
                           <span>
                             <span className="line-through text-slate-500 font-normal mr-1.5">-฿{Math.abs(selectedMember.carryover.currentWeekStatus.carriedIn).toLocaleString("th-TH")}</span>
                             <span className="text-emerald-400">฿0</span>
-                            <span className="block text-[9px] font-sans font-normal text-emerald-400 mt-0.5">✓ จ่ายทบแล้วค้างจ่ายและค่าปรับหายไป</span>
+                            <span className="block text-[9px] font-sans font-normal text-emerald-400 mt-0.5">✓ จ่ายทบยอดค้างครบแล้ว</span>
                           </span>
                         ) : (
                           `-฿${Math.abs(selectedMember.carryover.currentWeekStatus.carriedIn).toLocaleString("th-TH")}`
@@ -1125,24 +1140,29 @@ export default function MemberManager({
                       </p>
                     </div>
                     <div className="bg-slate-900/50 p-2.5 rounded-xl border border-slate-800/50">
-                      <p className="text-[10px] text-slate-400">ยอดรวมสัปดาห์นี้</p>
+                      <p className="text-[10px] text-slate-400">ยอดสุทธิสัปดาห์นี้</p>
                       <p className={`text-xs font-bold font-mono mt-0.5 ${selectedMember.carryover.currentWeekStatus.available >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
                         ฿{selectedMember.carryover.currentWeekStatus.available.toLocaleString("th-TH")}
                       </p>
+                      {selectedMember.carryover.currentWeekStatus.lateFeeThisWeek > 0 && (
+                        <p className="text-[9px] text-rose-300/80 font-sans mt-0.5">
+                          (หักค่าปรับรอบนี้ -฿{selectedMember.carryover.currentWeekStatus.lateFeeThisWeek.toLocaleString("th-TH")})
+                        </p>
+                      )}
                     </div>
                   </div>
 
-                  {selectedMember.carryover.currentWeekStatus.lateFeeThisWeek > 0 && selectedMember.carryover.currentWeekStatus.rawPaidThisWeek < selectedMember.carryover.currentWeekStatus.lateFeeThisWeek && (
-                    <div className="bg-rose-500/10 border border-rose-500/25 text-rose-300 text-xs py-2 px-3 rounded-xl flex items-center gap-1.5 justify-center font-semibold">
+                  {selectedMember.carryover.currentWeekStatus.totalLateFeeInDeficit > 0 && !selectedMember.isPaidFully && (
+                    <div className="bg-rose-500/10 border border-rose-500/25 text-rose-300 text-xs py-2 px-3 rounded-xl flex items-center gap-1.5 justify-center font-semibold flex-wrap text-center">
                       <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
-                      <span>⚡ ถูกบวกค่าปรับจ่ายล่าช้าในสัปดาห์นี้: <strong className="text-rose-400 font-mono">+฿{selectedMember.carryover.currentWeekStatus.lateFeeThisWeek.toLocaleString("th-TH")}</strong></span>
-                    </div>
-                  )}
-
-                  {selectedMember.carryover.currentWeekStatus.isLateFeeWaived && !selectedMember.isPaidFully && (
-                    <div className="bg-emerald-500/10 border border-emerald-500/25 text-emerald-300 text-xs py-2 px-3 rounded-xl flex items-center gap-1.5 justify-center font-semibold">
-                      <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
-                      <span>🛡️ สัปดาห์นี้ได้รับการละเว้นค่าปรับ (ค้างสัปดาห์ที่ {selectedMember.carryover.currentWeekStatus.overdueWeekNumber} จากสิทธิ์ละเว้น {selectedMember.carryover.currentWeekStatus.graceWeeks} สัปดาห์)</span>
+                      <span>
+                        ⚡ ค่าปรับรวมในยอดค้าง: <strong className="text-rose-400 font-mono">+฿{selectedMember.carryover.currentWeekStatus.totalLateFeeInDeficit.toLocaleString("th-TH")}</strong>
+                        {selectedMember.carryover.currentWeekStatus.lateFeeThisWeek > 0 && selectedMember.carryover.currentWeekStatus.totalLateFeeInDeficit > selectedMember.carryover.currentWeekStatus.lateFeeThisWeek && (
+                          <span className="text-[10px] font-normal text-rose-300/80 ml-1">
+                            (รอบนี้ +฿{selectedMember.carryover.currentWeekStatus.lateFeeThisWeek.toLocaleString("th-TH")})
+                          </span>
+                        )}
+                      </span>
                     </div>
                   )}
 
@@ -1160,7 +1180,7 @@ export default function MemberManager({
                     </div>
                   ) : (
                     <div className="bg-amber-500/10 border border-amber-500/20 text-amber-400 text-xs py-2 px-3 rounded-xl flex items-center gap-1.5 justify-center font-medium">
-                      <AlertTriangle className="w-4 h-4" /> ยังค้างสัปดาห์นี้อีก ฿{(selectedMember.carryover.currentWeekStatus.deficit).toLocaleString("th-TH")} (เป้าสัปดาห์ละ ฿{targetAmountPerMember.toLocaleString("th-TH")})
+                      <AlertTriangle className="w-4 h-4" /> ยังค้างสุทธิอีก ฿{(selectedMember.carryover.currentWeekStatus.deficit).toLocaleString("th-TH")} (เป้าสัปดาห์ละ ฿{targetAmountPerMember.toLocaleString("th-TH")})
                     </div>
                   )}
                 </div>
@@ -1226,16 +1246,6 @@ export default function MemberManager({
                                 <span>ค่าปรับจ่ายล่าช้าในสัปดาห์นี้:</span>
                               </span>
                               <strong className="font-mono text-rose-400">+฿{week.lateFee}</strong>
-                            </div>
-                          )}
-
-                          {week.isLateFeeWaived && (
-                            <div className="bg-emerald-500/10 border border-emerald-500/25 text-emerald-300 text-[10px] py-1 px-2 rounded-lg flex items-center justify-between">
-                              <span className="flex items-center gap-1 font-semibold">
-                                <ShieldCheck className="w-3 h-3 text-emerald-400" />
-                                <span>ได้รับการละเว้นค่าปรับ (ค้างสัปดาห์ที่ {week.overdueWeekNumber || 1}):</span>
-                              </span>
-                              <strong className="font-mono text-emerald-400">🛡️ ยกเว้น (฿{week.waivedLateFeeAmount || 0})</strong>
                             </div>
                           )}
 

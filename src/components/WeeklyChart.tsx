@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import { Transaction, Member } from "../types";
 import { Calendar, TrendingUp, DollarSign, CalendarRange, Info } from "lucide-react";
 import { motion } from "motion/react";
-import { parseTxDateTime } from "../lib/carryover";
+import { parseTxDateTime, getMondayOfDate, formatThaiShortDate, toAmount, roundBaht } from "../lib/carryover";
 
 interface WeeklyChartProps {
   transactions: Transaction[];
@@ -24,32 +24,17 @@ export default function WeeklyChart({ transactions, members }: WeeklyChartProps)
 
   const weeklyData = useMemo(() => {
     const weeks: WeekData[] = [];
-    const now = new Date();
-    const currentDay = now.getDay();
-    const diffToMonday = currentDay === 0 ? -6 : 1 - currentDay;
+    const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
+    const currentMondayMs = getMondayOfDate(new Date()).getTime();
 
-    // Generate weeks dynamically
+    // Generate last 6 weeks aligned to Monday 00:00 Bangkok time
     for (let i = 5; i >= 0; i--) {
-      const startOfWeek = new Date();
-      startOfWeek.setDate(now.getDate() + diffToMonday - i * 7);
-      startOfWeek.setHours(0, 0, 0, 0); // Monday 00:00:00
+      const startMs = currentMondayMs - i * WEEK_MS;
+      const startOfWeek = new Date(startMs);
+      const endOfWeek = new Date(startMs + WEEK_MS); // Next Monday 00:00:00 Bangkok (exclusive)
+      const endSundayNoon = new Date(startMs + 6 * 24 * 60 * 60 * 1000 + 12 * 60 * 60 * 1000);
 
-      const endOfWeek = new Date(startOfWeek);
-      endOfWeek.setDate(startOfWeek.getDate() + 7);
-      endOfWeek.setHours(0, 0, 0, 0); // Next Monday 00:00:00 (exclusive)
-
-      const endDisplay = new Date(startOfWeek);
-      endDisplay.setDate(startOfWeek.getDate() + 6);
-
-      // Format Labels
-      const formatDate = (d: Date) => {
-        return d.toLocaleDateString("th-TH", {
-          day: "numeric",
-          month: "short",
-        });
-      };
-
-      const label = `${formatDate(startOfWeek)} - ${formatDate(endDisplay)}`;
+      const label = `${formatThaiShortDate(startOfWeek)} - ${formatThaiShortDate(endSundayNoon)}`;
       const shortLabel = `สัปดาห์ที่ ${6 - i}`;
 
       weeks.push({
@@ -65,11 +50,11 @@ export default function WeeklyChart({ transactions, members }: WeeklyChartProps)
 
     // Populate data with actual transactions
     transactions.forEach((tx) => {
-      const txDate = parseTxDateTime(tx);
+      const txMs = parseTxDateTime(tx).getTime();
 
       weeks.forEach((week) => {
-        if (txDate >= week.startDate && txDate < week.endDate) {
-          week.amount += tx.amount;
+        if (txMs >= week.startDate.getTime() && txMs < week.endDate.getTime()) {
+          week.amount = roundBaht(week.amount + toAmount(tx.amount));
           week.count += 1;
           week.txs.push(tx);
         }
