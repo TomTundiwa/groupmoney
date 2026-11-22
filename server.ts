@@ -113,17 +113,53 @@ app.post("/api/parse-slip", async (req, res) => {
       return bankMap[normalized] || bankMap[normalized.toLowerCase()] || code;
     };
 
+    // Sanitize OCR/API slip dates against multi-year misreads (e.g. 2022/2023) or impossible dates
+    const sanitizeSlipDate = (rawDate?: string): string => {
+      const todayBkk = getBangkokDateString();
+      const norm = normalizeDateString(rawDate);
+      if (!norm) return todayBkk;
+
+      const parts = norm.split("-").map(Number);
+      if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) {
+        return todayBkk;
+      }
+      const [y, m, d] = parts;
+      const currentYear = parseInt(todayBkk.slice(0, 4), 10);
+
+      if (y < currentYear - 1 || y > currentYear + 1) {
+        console.warn(`[SLIP PARSER] Suspicious OCR year "${norm}" (raw: "${rawDate}"), falling back to ${todayBkk}`);
+        return todayBkk;
+      }
+
+      const parsedUtc = Date.UTC(y, m - 1, d);
+      const check = new Date(parsedUtc);
+      if (
+        check.getUTCFullYear() !== y ||
+        check.getUTCMonth() !== m - 1 ||
+        check.getUTCDate() !== d
+      ) {
+        return todayBkk;
+      }
+
+      const [ty, tm, td] = todayBkk.split("-").map(Number);
+      const todayUtc = Date.UTC(ty, tm - 1, td);
+      if (parsedUtc > todayUtc + 2 * 24 * 60 * 60 * 1000) {
+        console.warn(`[SLIP PARSER] Future OCR date "${norm}" (raw: "${rawDate}"), falling back to ${todayBkk}`);
+        return todayBkk;
+      }
+
+      return norm;
+    };
+
     // Helper to parse SlipOK/Slip2Go date format
     const parseTransDate = (dateStr: string): string => {
       if (!dateStr) return getBangkokDateString();
       const cleaned = dateStr.replace(/[^0-9]/g, ""); // e.g. "20240715" or "25690715"
       if (cleaned.length === 8) {
         const formatted = `${cleaned.substring(0, 4)}-${cleaned.substring(4, 6)}-${cleaned.substring(6, 8)}`;
-        return normalizeDateString(formatted) || getBangkokDateString();
+        return sanitizeSlipDate(formatted);
       }
-      const norm = normalizeDateString(dateStr);
-      if (norm) return norm;
-      return getBangkokDateString();
+      return sanitizeSlipDate(dateStr);
     };
 
     // Helper to parse SlipOK/Slip2Go time format
@@ -212,6 +248,7 @@ Follow these strict rules to ensure absolute accuracy:
 
 3. DATE:
    - Identify the transfer date (e.g., "14 ก.ค. 69" or "14 Jul 2026").
+   - Double-check the year digits carefully (do NOT confuse 69/2569 with 65/2565 or 66/2566). Current Bangkok year is ${getBangkokDateString().slice(0, 4)} (B.E. ${parseInt(getBangkokDateString().slice(0, 4), 10) + 543}).
    - BE Year Conversion: If the date is in Thai Buddhist Era (B.E. - e.g., "2569", "2568", "2567" or short "69", "68", "67"), convert it to Western Gregorian Era year (Gregorian Year = B.E. Year - 543 or 2000 + (Short B.E. Year - 43)).
      - B.E. 2569 or 69 -> 2026
      - B.E. 2568 or 68 -> 2025
@@ -411,7 +448,7 @@ Follow these strict rules to ensure absolute accuracy:
 
       const amount = roundBaht(toAmount(data.amount));
 
-      const date = normalizeDateString(data.date) || getBangkokDateString();
+      const date = sanitizeSlipDate(data.date);
 
       let time = (data.time || "").trim();
       // Ensure time contains only HH:MM (strip seconds or AM/PM/น.)
