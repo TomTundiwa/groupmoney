@@ -2,7 +2,7 @@ import React, { useState, useMemo } from "react";
 import { Group, Member, Transaction } from "../types";
 import { Plus, Users, Landmark, PiggyBank, Target, ChevronDown, Lock, Unlock, ShieldAlert, ShieldCheck, Trash2, Key, Copy, Check, Smartphone, RefreshCw, Settings, Crown, Edit2, Sparkles, DollarSign, Radio, Bot, BellRing, Palette, Sun, Moon } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
-import { calculateMemberCarryover, roundBaht, toAmount } from "../lib/carryover";
+import { calculateMemberCarryover, getGroupLateFeeOptions, roundBaht, toAmount } from "../lib/carryover";
 import ThemeSelectorModal, { AppTheme, THEME_OPTIONS } from "./ThemeSelectorModal";
 
 interface HeaderProps {
@@ -73,7 +73,7 @@ export default function Header({
   const [editTotalReason, setEditTotalReason] = useState("");
   const [isUpdatingTotal, setIsUpdatingTotal] = useState(false);
 
-  // Profile states
+  // Profile & Account states
   const [showProfileModal, setShowProfileModal] = useState(false);
   const [profileNickInput, setProfileNickInput] = useState("");
   const [profileRealInput, setProfileRealInput] = useState("");
@@ -208,7 +208,8 @@ export default function Header({
         activeGroup?.createdAt || new Date().toISOString(),
         activeGroup?.lateFeePerWeek || 0,
         member.initialCarryover || 0,
-        member.customLateFee
+        member.customLateFee,
+        getGroupLateFeeOptions(activeGroup)
       );
       return {
         member,
@@ -329,12 +330,12 @@ export default function Header({
 
                <button
                  onClick={handleOpenProfileModal}
-                 className="flex items-center gap-1.5 bg-slate-800 hover:bg-slate-700/80 text-teal-400 border border-slate-700 hover:border-slate-600 px-3 py-2 rounded-xl text-xs font-sans font-bold shadow-sm transition cursor-pointer"
-                 title="ตั้งค่าโปรไฟล์และรายชื่อของคุณ"
+                 className="flex items-center gap-1.5 bg-slate-800 hover:bg-slate-700/80 text-teal-400 border border-slate-700 hover:border-slate-600 px-3 py-2 rounded-xl text-xs font-sans font-bold shadow-sm transition cursor-pointer whitespace-nowrap shrink-0"
+                 title="ตั้งค่าโปรไฟล์และชื่อผู้โอนของคุณ"
+                 id="header-account-btn"
                >
                  <span className="text-sm shrink-0">{profileEmoji || "🦊"}</span>
-                 <span className="hidden sm:inline">โปรไฟล์:</span>
-                 <span className="max-w-[80px] truncate">{profileNickname || "ตั้งค่าโปรไฟล์"}</span>
+                 <span className="max-w-[120px] truncate">{profileNickname || "ตั้งค่าโปรไฟล์"}</span>
                </button>
 
                {/* Theme Selector Button & Quick Toggle */}

@@ -1,6 +1,6 @@
 import express from "express";
 import path from "path";
-import { GoogleGenAI, Type } from "@google/genai";
+import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 import dotenv from "dotenv";
 import heicConvert from "heic-convert";
 import { getBangkokDateString, getBangkokTimeString, normalizeDateString, roundBaht, toAmount } from "./src/lib/carryover";
@@ -8,9 +8,10 @@ import { getBangkokDateString, getBangkokTimeString, normalizeDateString, roundB
 dotenv.config();
 
 const app = express();
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
+app.set("trust proxy", 1);
 
-// Enable CORS and handle preflight requests for all endpoints
+// Enable CORS across all endpoints
 app.use((req, res, next) => {
   res.header("Access-Control-Allow-Origin", "*");
   res.header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
@@ -30,6 +31,7 @@ app.get("/api/health", (req, res) => {
   res.json({ status: "ok", uptime: process.uptime() });
 });
 
+
 // Shared Gemini API client initialization
 const ai = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
@@ -40,20 +42,22 @@ const ai = new GoogleGenAI({
   },
 });
 
-// Server-side API endpoint to parse the uploaded transaction slip using Gemini 3.5 Flash
+// Server-side API endpoint to parse the uploaded transaction slip on the main server
 app.post("/api/parse-slip", async (req, res) => {
   try {
     const { imageBase64, mimeType } = req.body;
 
     if (!imageBase64 || !mimeType) {
       return res.status(400).json({
+        success: false,
         error: "Missing imageBase64 or mimeType in request body.",
       });
     }
 
     if (!process.env.GEMINI_API_KEY) {
       return res.status(500).json({
-        error: "GEMINI_API_KEY is not configured on the server.",
+        success: false,
+        error: "ยังไม่ได้ตั้งค่า GEMINI_API_KEY บนเซิร์ฟเวอร์หลัก กรุณาตรวจสอบใน Settings > Secrets",
       });
     }
 
@@ -87,31 +91,6 @@ app.post("/api/parse-slip", async (req, res) => {
         console.error("Error during server-side HEIC conversion:", convErr);
       }
     }
-
-    // Helper function to map Thai bank codes to readable names
-    const mapBankCode = (code: string): string => {
-      if (!code) return "ธนาคาร";
-      const normalized = code.trim().replace(/^0+/, ""); // strip leading zeros
-      const bankMap: { [key: string]: string } = {
-        "2": "BBL",
-        "4": "KBank",
-        "6": "KTB",
-        "11": "TTB",
-        "14": "SCB",
-        "25": "Krungsri",
-        "30": "GSB",
-        "24": "UOB",
-        "34": "BAAC",
-        "kbank": "KBank",
-        "scb": "SCB",
-        "ktb": "KTB",
-        "bbl": "BBL",
-        "krungsri": "Krungsri",
-        "ttb": "TTB",
-        "gsb": "GSB",
-      };
-      return bankMap[normalized] || bankMap[normalized.toLowerCase()] || code;
-    };
 
     // Sanitize OCR/API slip dates against multi-year misreads (e.g. 2022/2023) or impossible dates
     const sanitizeSlipDate = (rawDate?: string): string => {
@@ -150,80 +129,6 @@ app.post("/api/parse-slip", async (req, res) => {
 
       return norm;
     };
-
-    // Helper to parse SlipOK/Slip2Go date format
-    const parseTransDate = (dateStr: string): string => {
-      if (!dateStr) return getBangkokDateString();
-      const cleaned = dateStr.replace(/[^0-9]/g, ""); // e.g. "20240715" or "25690715"
-      if (cleaned.length === 8) {
-        const formatted = `${cleaned.substring(0, 4)}-${cleaned.substring(4, 6)}-${cleaned.substring(6, 8)}`;
-        return sanitizeSlipDate(formatted);
-      }
-      return sanitizeSlipDate(dateStr);
-    };
-
-    // Helper to parse SlipOK/Slip2Go time format
-    const parseTransTime = (timeStr: string): string => {
-      if (!timeStr) return getBangkokTimeString();
-      const cleaned = timeStr.replace(/[^0-9]/g, ""); // e.g. "142531"
-      if (cleaned.length >= 4) {
-        return `${cleaned.substring(0, 2)}:${cleaned.substring(2, 4)}`;
-      }
-      if (timeStr.includes(":")) {
-        return timeStr.slice(0, 5); // e.g. "14:25"
-      }
-      return getBangkokTimeString();
-    };
-
-    const slipOkApiKey = process.env.SLIPOK_API_KEY;
-    const slipOkBranchId = process.env.SLIPOK_BRANCH_ID || "71624";
-    const hasSlipOk = !!(slipOkApiKey && slipOkApiKey !== "SLIPOK9AS7RET");
-
-    if (hasSlipOk) {
-      try {
-        console.log("[SLIP PARSER] Making SlipOK API call...");
-        const buffer = Buffer.from(finalBase64Data, "base64");
-        const blob = new Blob([buffer], { type: finalMimeType });
-        const formData = new FormData();
-        formData.append("files", blob, "slip.jpg");
-
-        const slipOkResponse = await fetch(`https://api.slipok.com/api/line/apikey/${slipOkBranchId}`, {
-          method: "POST",
-          headers: {
-            "x-authorization": slipOkApiKey,
-          },
-          body: formData,
-        });
-
-        if (slipOkResponse.ok) {
-          const resJson: any = await slipOkResponse.json();
-          console.log("[SLIP PARSER] SlipOK parsed successfully:", JSON.stringify(resJson));
-          if (resJson && resJson.success && resJson.data) {
-            const data = resJson.data;
-            const rawSenderName = data.sender?.displayName || data.sender?.name || "";
-            const senderName = rawSenderName.replace(/^(นาย|นาง|นางสาว|น\.ส\.|ด\.ช\.|ด\.ญ\.|mr\.|ms\.|mrs\.)\s*/i, "").trim();
-
-            const parsedResult = {
-              senderName: senderName || "ไม่ระบุชื่อผู้โอน",
-              amount: parseFloat(data.amount) || 0,
-              date: parseTransDate(data.transDate),
-              time: parseTransTime(data.transTime),
-              bank: mapBankCode(data.sendingBank),
-              isSuccess: data.success !== false,
-              method: "SlipOK API"
-            };
-            console.log("[SLIP PARSER] Returning SlipOK result:", parsedResult);
-            return res.json({ success: true, data: parsedResult });
-          } else {
-            console.log("[SLIP PARSER] SlipOK response success was false, falling back to Gemini AI:", resJson);
-          }
-        } else {
-          console.log(`[SLIP PARSER] SlipOK API unavailable (status ${slipOkResponse.status}), seamlessly falling back to Gemini AI.`);
-        }
-      } catch (err: any) {
-        console.log("[SLIP PARSER] SlipOK integration check skipped, falling back seamlessly to Gemini AI.");
-      }
-    }
 
     // Structured prompt for bank slip details extraction with extreme accuracy rules
     const prompt = `Analyze this Thai bank transfer slip image and accurately extract the transaction details.
@@ -274,115 +179,150 @@ Follow these strict rules to ensure absolute accuracy:
    - Set isSuccess to true if the transaction is successful.
    - Set isSuccess to false if the slip is a draft, canceled, scheduled transaction, or incomplete.`;
 
-    const imagePart = {
-      inlineData: {
-        mimeType: finalMimeType,
-        data: finalBase64Data,
-      },
-    };
+    const isTextSlip = finalMimeType.startsWith("text/") || finalMimeType === "application/csv";
+    const parts = isTextSlip
+      ? [
+          {
+            text: `${prompt}\n\nSlip text content:\n${Buffer.from(finalBase64Data, "base64").toString("utf8")}`,
+          },
+        ]
+      : [
+          {
+            inlineData: {
+              mimeType: finalMimeType,
+              data: finalBase64Data,
+            },
+          },
+          {
+            text: prompt,
+          },
+        ];
 
-    const textPart = {
-      text: prompt,
-    };
-
-    const config = {
-      temperature: 0.1, // Set lower temperature for deterministic & accurate factual OCR parsing
-      responseMimeType: "application/json",
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          senderName: {
-            type: Type.STRING,
-            description: "ชื่อเต็มผู้โอนเงินที่ถูกต้องที่สุด (ภาษาไทย หรือ อังกฤษ) ต้องไม่มีคำนำหน้าชื่อ และต้องพยายามอ่านสระ วรรณยุกต์ให้ครบถ้วน ห้ามสะกดผิด เช่น 'สมชาย ดีมาก' หรือ 'Somchai Deemak'",
-          },
-          amount: {
-            type: Type.NUMBER,
-            description: "ตัวเลขยอดเงินที่โอนสำเร็จจริงๆ เท่านั้น (ห้ามรวมค่าธรรมเนียม) เป็นเลขทศนิยม เช่น 250.00",
-          },
-          date: {
-            type: Type.STRING,
-            description: "วันที่ทำการโอน รูปแบบ YYYY-MM-DD",
-          },
-          time: {
-            type: Type.STRING,
-            description: "เวลาที่ทำการโอน รูปแบบ HH:MM",
-          },
-          bank: {
-            type: Type.STRING,
-            description: "ชื่อย่อหรือชื่อเต็มของธนาคาร เช่น KBank, SCB, PromptPay, KTB, BBL",
-          },
-          isSuccess: {
-            type: Type.BOOLEAN,
-            description: "เป็นหลักฐานการโอนเงินที่ถูกต้องและสำเร็จจริงหรือไม่",
-          },
+    const responseSchema = {
+      type: Type.OBJECT,
+      properties: {
+        senderName: {
+          type: Type.STRING,
+          description: "ชื่อเต็มผู้โอนเงินที่ถูกต้องที่สุด (ภาษาไทย หรือ อังกฤษ) ต้องไม่มีคำนำหน้าชื่อ และต้องพยายามอ่านสระ วรรณยุกต์ให้ครบถ้วน ห้ามสะกดผิด เช่น 'สมชาย ดีมาก' หรือ 'Somchai Deemak'",
         },
-        required: ["senderName", "amount", "date", "time", "bank", "isSuccess"],
+        amount: {
+          type: Type.NUMBER,
+          description: "ตัวเลขยอดเงินที่โอนสำเร็จจริงๆ เท่านั้น (ห้ามรวมค่าธรรมเนียม) เป็นเลขทศนิยม เช่น 250.00",
+        },
+        date: {
+          type: Type.STRING,
+          description: "วันที่ทำการโอน รูปแบบ YYYY-MM-DD",
+        },
+        time: {
+          type: Type.STRING,
+          description: "เวลาที่ทำการโอน รูปแบบ HH:MM",
+        },
+        bank: {
+          type: Type.STRING,
+          description: "ชื่อย่อหรือชื่อเต็มของธนาคาร เช่น KBank, SCB, PromptPay, KTB, BBL",
+        },
+        isSuccess: {
+          type: Type.BOOLEAN,
+          description: "เป็นหลักฐานการโอนเงินที่ถูกต้องและสำเร็จจริงหรือไม่",
+        },
       },
+      required: ["senderName", "amount", "date", "time", "bank", "isSuccess"],
     };
 
     let response;
     let lastError: any = null;
     let succeededModel = "";
 
-    // Models prioritized according to current platform support and availability.
-    // gemini-3.8-flash is the primary model for multimodal text extraction.
     const modelsToTry = [
-      "gemini-3.8-flash",
+      "gemini-4-hydrogen",
       "gemini-3.1-flash-lite",
-      "gemini-flash-latest",
-      "gemini-3.1-pro-preview",
-      "gemini-3.5-flash",
     ];
 
-    // 1. Try with responseSchema (structured output) across models
+    const callWithTimeout = async <T,>(promise: Promise<T>, timeoutMs = 25000): Promise<T> => {
+      let timer: ReturnType<typeof setTimeout>;
+      try {
+        return await Promise.race([
+          promise,
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error("AI_TIMEOUT")), timeoutMs);
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer!);
+      }
+    };
+
+    const isFatalAuthError = (err: any): boolean => {
+      const msg = String(err?.message || err || "");
+      return (
+        msg.includes("API_KEY_INVALID") ||
+        msg.includes("PERMISSION_DENIED") ||
+        msg.includes("API key not valid")
+      );
+    };
+
+    // 1. Try structured JSON schema with primary & fallback models on the main server
     for (const modelName of modelsToTry) {
       try {
-        console.log(`[SLIP PARSER] Attempting with model: ${modelName} (structured schema)...`);
-        response = await ai.models.generateContent({
-          model: modelName,
-          contents: { parts: [imagePart, textPart] },
-          config,
-        });
+        console.log(`[SLIP PARSER] Main server analyzing slip with ${modelName} (schema)...`);
+        response = await callWithTimeout(
+          ai.models.generateContent({
+            model: modelName,
+            contents: { parts },
+            config: {
+              responseMimeType: "application/json",
+              responseSchema,
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            },
+          })
+        );
         succeededModel = modelName;
-        break; // Successfully got response
+        break;
       } catch (err: any) {
-        console.warn(`[SLIP PARSER] Model ${modelName} with schema failed:`, err.message || err);
+        console.warn(`[SLIP PARSER] Model ${modelName} with schema failed:`, err?.message || err);
         lastError = err;
-        // Continue to next available model (handles 503 high demand spikes or 429 automatically)
+        if (isFatalAuthError(err)) break;
       }
     }
 
-    // 2. If structured schema failed (e.g. schema limitations), fallback to raw JSON generation
-    if (!response) {
-      console.warn("[SLIP PARSER] All schema-based models failed. Initiating fallback without schema...");
-      const fallbackConfig = {
-        temperature: 0.1,
-        responseMimeType: "application/json",
-      };
-
+    // 2. Fallback to raw JSON generation without schema if schema-based calls failed (and not an auth error)
+    if (!response && !isFatalAuthError(lastError)) {
+      console.warn("[SLIP PARSER] Retrying without responseSchema on main server...");
       for (const modelName of modelsToTry) {
         try {
-          console.log(`[SLIP PARSER] Attempting with model: ${modelName} (raw JSON fallback)...`);
-          response = await ai.models.generateContent({
-            model: modelName,
-            contents: { parts: [imagePart, textPart] },
-            config: fallbackConfig,
-          });
+          console.log(`[SLIP PARSER] Main server analyzing slip with ${modelName} (raw JSON)...`);
+          response = await callWithTimeout(
+            ai.models.generateContent({
+              model: modelName,
+              contents: { parts },
+              config: {
+                responseMimeType: "application/json",
+                thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              },
+            })
+          );
           succeededModel = modelName;
-          break; // Successfully got response
+          break;
         } catch (err: any) {
-          console.warn(`[SLIP PARSER] Model ${modelName} without schema failed:`, err.message || err);
+          console.warn(`[SLIP PARSER] Model ${modelName} without schema failed:`, err?.message || err);
           lastError = err;
+          if (isFatalAuthError(err)) break;
         }
       }
     }
 
     if (!response) {
       const errStr = typeof lastError === "string" ? lastError : (lastError?.message || JSON.stringify(lastError || ""));
+      if (isFatalAuthError(lastError)) {
+        throw new Error("GEMINI_API_KEY ไม่ถูกต้องหรือไม่มีสิทธิ์ใช้งาน กรุณาตรวจสอบคีย์ใน Settings > Secrets");
+      }
+      if (errStr.includes("AI_TIMEOUT")) {
+        throw new Error("เซิร์ฟเวอร์ใช้เวลาอ่านสลิปนานเกินกำหนด กรุณาลองใหม่อีกครั้ง");
+      }
       const isHighDemand = errStr.includes("503") || errStr.includes("high demand") || errStr.includes("UNAVAILABLE");
       const errorMsg = isHighDemand
-        ? "ระบบ AI สแกนสลิปมีผู้ใช้งานหนาแน่นชั่วคราว (503 High Demand) กรุณาลองใหม่อีกครั้งใน 1-2 นาที หรือเลือกกรอกยอดเงินด้วยตนเอง"
-        : `ไม่สามารถสแกนสลิปผ่าน AI ได้: ${errStr}`;
+        ? "ระบบ AI สแกนสลิปบนเซิร์ฟเวอร์หลักมีผู้ใช้งานหนาแน่นชั่วคราว กรุณาลองใหม่อีกครั้งใน 1-2 นาที หรือกรอกยอดเงินด้วยตนเอง"
+        : `ไม่สามารถสแกนสลิปผ่านเซิร์ฟเวอร์หลักได้: ${errStr}`;
       throw new Error(errorMsg);
     }
 
@@ -473,7 +413,7 @@ Follow these strict rules to ensure absolute accuracy:
     const finalData = normalizeParsedData(rawParsed);
     const resultWithMethod = {
       ...finalData,
-      method: "Gemini AI"
+      method: "เซิร์ฟเวอร์หลัก (Gemini AI)"
     };
     console.log("[SLIP PARSER] Normalized and Sanitized result:", resultWithMethod);
 
@@ -1115,8 +1055,8 @@ app.use((err: any, req: express.Request, res: express.Response, next: express.Ne
   if (res.headersSent) {
     return next(err);
   }
-  if (req.path.startsWith("/api/")) {
-    return res.status(err.status || 500).json({
+  if (req.path.startsWith("/api/") || req.originalUrl.startsWith("/api/")) {
+    return res.status(err.status || err.statusCode || 500).json({
       success: false,
       error: err.message || "เกิดข้อผิดพลาดภายในเซิร์ฟเวอร์",
     });
@@ -1138,37 +1078,94 @@ async function startServer() {
     process.env.NODE_ENV === "production" ||
     (typeof __filename !== "undefined" && (__filename.endsWith(".cjs") || __filename.includes("dist")));
 
+  let activeFrontendHandler: express.RequestHandler | null = null;
+
   if (!isProduction) {
-    try {
-      const { createServer: createViteServer } = await import("vite");
-      const vite = await createViteServer({
-        server: { middlewareMode: true },
-        appType: "spa",
-      });
-      app.use(vite.middlewares);
-    } catch (viteErr) {
-      console.warn("Could not start Vite dev middleware, serving static dist instead:", viteErr);
-      const distPath = path.join(process.cwd(), "dist");
-      app.use(express.static(distPath));
-      app.get("*", (req, res) => {
-        res.sendFile(path.join(distPath, "index.html"));
-      });
-    }
+    // Delegate non-API requests through activeFrontendHandler once Vite finishes booting,
+    // so /api/* routes are immediately live on port 3000 without any startup gap.
+    app.use((req, res, next) => {
+      if (activeFrontendHandler) {
+        return activeFrontendHandler(req, res, next);
+      }
+      if (req.path.startsWith("/api/")) {
+        return next();
+      }
+      res.setHeader("Retry-After", "1");
+      return res.status(503).send("กำลังเตรียมหน้าเว็บ กรุณารอสักครู่แล้วรีเฟรช...");
+    });
   } else {
     const distPath = path.join(process.cwd(), "dist");
     app.use(express.static(distPath));
-    app.get("*", (req, res) => {
+    app.get("*", (_req, res) => {
       res.sendFile(path.join(distPath, "index.html"));
     });
   }
 
-  app.listen(PORT, "0.0.0.0", () => {
+  app.listen(PORT, "0.0.0.0", async () => {
     console.log(`Server running on http://localhost:${PORT}`);
     // Start automated overdue notification scheduler (6:00, 12:00, 15:00, 20:00 Bangkok time)
     try {
       overdueScheduler.start();
     } catch (schedErr) {
       console.error("Failed to start overdue scheduler:", schedErr);
+    }
+
+    if (!isProduction) {
+      try {
+        const { createServer: createViteServer } = await import("vite");
+        const vite = await createViteServer({
+          server: {
+            middlewareMode: true,
+            hmr: false,
+            ws: false,
+            watch: null,
+          },
+          appType: "spa",
+        });
+
+        const viteRouter = express.Router();
+        // Prevent @vite/client from opening a failing WebSocket to port 24678 when HMR is disabled
+        viteRouter.get("/@vite/client", async (_req, res, next) => {
+          try {
+            const transformed = await vite.transformRequest("/@vite/client");
+            if (!transformed?.code) {
+              return next();
+            }
+            const startMarker = "const transport = normalizeModuleRunnerTransport(";
+            const endMarker = "let willUnload = false;";
+            const startIdx = transformed.code.indexOf(startMarker);
+            const endIdx = transformed.code.indexOf(endMarker);
+
+            let code = transformed.code;
+            if (startIdx !== -1 && endIdx > startIdx) {
+              const noopTransport =
+                "const transport = normalizeModuleRunnerTransport({\n" +
+                "  async connect() {},\n" +
+                "  async disconnect() {},\n" +
+                "  send() {}\n" +
+                "});\n";
+              code = code.slice(0, startIdx) + noopTransport + code.slice(endIdx);
+            }
+
+            res.setHeader("Content-Type", "application/javascript; charset=utf-8");
+            res.setHeader("Cache-Control", "no-cache");
+            return res.status(200).send(code);
+          } catch (err) {
+            return next(err);
+          }
+        });
+        viteRouter.use(vite.middlewares);
+        activeFrontendHandler = viteRouter;
+      } catch (viteErr) {
+        console.warn("Could not start Vite dev middleware, serving static dist instead:", viteErr);
+        const distPath = path.join(process.cwd(), "dist");
+        const fallbackRouter = express.Router();
+        fallbackRouter.use(express.static(distPath));
+        fallbackRouter.get("*", (_req, res) => {
+          res.sendFile(path.join(distPath, "index.html"));
+        });
+        activeFrontendHandler = fallbackRouter;
+      }
     }
   });
 }

@@ -1,5 +1,5 @@
-import React, { useState, useEffect, useMemo, useRef } from "react";
-import { Group, Member, Transaction, ParsedSlipResult } from "./types";
+import React, { useState, useEffect, useMemo } from "react";
+import { Group, LateFeeMode, LateFeeUnit, Member, Transaction, ParsedSlipResult } from "./types";
 import Header from "./components/Header";
 import WeeklyChart from "./components/WeeklyChart";
 import SlipUploader from "./components/SlipUploader";
@@ -13,8 +13,10 @@ import { db } from "./lib/firebase";
 import { restoreStarterGroupData } from "./lib/restoreStarterData";
 import {
   calculateMemberCarryover,
+  formatLateFeeRuleText,
   getBangkokDateString,
   getBangkokTimeString,
+  getGroupLateFeeOptions,
   getMondayOfDate,
   parseTxDateTime,
   roundBaht,
@@ -53,20 +55,25 @@ function loadCachedArray<T>(key: string): T[] {
   }
 }
 
+function getOrCreateDeviceId(): string {
+  try {
+    const existing = localStorage.getItem("sb_device_id");
+    if (existing && existing.trim()) return existing.trim();
+    const generated = `DEV-${Math.random().toString(36).substring(2, 8).toUpperCase()}`;
+    localStorage.setItem("sb_device_id", generated);
+    return generated;
+  } catch {
+    return `DEV-${Math.random().toString(36).substring(2, 8).toUpperCase()}`;
+  }
+}
+
 export default function App() {
   const [groups, setGroups] = useState<Group[]>(() => loadCachedArray<Group>("sb_cache_groups"));
   const [members, setMembers] = useState<Member[]>(() => loadCachedArray<Member>("sb_cache_members"));
   const [transactions, setTransactions] = useState<Transaction[]>(() => loadCachedArray<Transaction>("sb_cache_txs"));
   const [firestoreQuotaExceeded, setFirestoreQuotaExceeded] = useState(false);
   const [quotaBannerDismissed, setQuotaBannerDismissed] = useState(false);
-  const [deviceId, setDeviceId] = useState<string>(() => {
-    let id = localStorage.getItem("sb_device_id");
-    if (!id) {
-      id = `DEV-${Math.random().toString(36).substring(2, 8).toUpperCase()}`;
-      localStorage.setItem("sb_device_id", id);
-    }
-    return id;
-  });
+  const [deviceId, setDeviceId] = useState<string>(() => getOrCreateDeviceId());
   const [profileNickname, setProfileNickname] = useState<string>(() => localStorage.getItem("sb_profile_nickname") || "");
   const [profileRealName, setProfileRealName] = useState<string>(() => localStorage.getItem("sb_profile_realname") || "");
   const [profileEmoji, setProfileEmoji] = useState<string>(() => localStorage.getItem("sb_profile_emoji") || "🦊");
@@ -97,9 +104,7 @@ export default function App() {
     document.documentElement.setAttribute("data-theme", currentTheme);
   }, [currentTheme]);
 
-  const [activeGroupId, setActiveGroupId] = useState<string>(() => {
-    return localStorage.getItem("sb_active_id") || "";
-  });
+  const [activeGroupId, setActiveGroupId] = useState<string>(() => localStorage.getItem("sb_active_id") || "");
 
   // Page navigation state: "uploader" | "transactions" | "members" | "overview"
   const [activePage, setActivePage] = useState<"uploader" | "transactions" | "members" | "overview">(() => {
@@ -136,25 +141,7 @@ export default function App() {
     window.addEventListener("hashchange", handleHash);
     return () => window.removeEventListener("hashchange", handleHash);
   }, []);
-  const [createdGroupIds, setCreatedGroupIds] = useState<string[]>(() => {
-    try {
-      const saved = localStorage.getItem("sb_created_groups");
-      if (saved) {
-        return JSON.parse(saved);
-      }
-      // Migration: Treat already existing groups in storage as created by this user
-      const localGroups = localStorage.getItem("sb_groups");
-      if (localGroups) {
-        const parsed = JSON.parse(localGroups);
-        if (Array.isArray(parsed)) {
-          return parsed.map((g: any) => g.id);
-        }
-      }
-      return [];
-    } catch {
-      return [];
-    }
-  });
+  const [createdGroupIds, setCreatedGroupIds] = useState<string[]>(() => loadCachedArray<string>("sb_created_groups"));
 
   const [onboardCode, setOnboardCode] = useState("");
   const [onboardError, setOnboardError] = useState("");
@@ -175,6 +162,9 @@ export default function App() {
   const [editGroupError, setEditGroupError] = useState("");
   const [editGroupSuccess, setEditGroupSuccess] = useState(false);
   const [editLateFeePerWeek, setEditLateFeePerWeek] = useState<number>(0);
+  const [editLateFeeMode, setEditLateFeeMode] = useState<LateFeeMode>("flat");
+  const [editLateFeeIncrement, setEditLateFeeIncrement] = useState<number>(0);
+  const [editLateFeeUnit, setEditLateFeeUnit] = useState<LateFeeUnit>("week");
   const [editLateFeeNote, setEditLateFeeNote] = useState("");
   const [editLeaderPasscode, setEditLeaderPasscode] = useState("");
   const [editCoLeadersInput, setEditCoLeadersInput] = useState("");
@@ -294,28 +284,12 @@ export default function App() {
     setTimeout(() => setCronCopied(false), 2500);
   };
 
-  const [unlockedGroupIds, setUnlockedGroupIds] = useState<string[]>(() => {
-    try {
-      const saved = localStorage.getItem("sb_unlocked_groups");
-      return saved ? JSON.parse(saved) : [];
-    } catch (e) {
-      return [];
-    }
-  });
+  const [unlockedGroupIds, setUnlockedGroupIds] = useState<string[]>(() => loadCachedArray<string>("sb_unlocked_groups"));
 
   // Compute leader status dynamically (Creator has leader status)
   const isLeader = createdGroupIds.includes(activeGroupId);
 
-  // Save unlocked group IDs and created group IDs to localStorage when changed
-  useEffect(() => {
-    localStorage.setItem("sb_unlocked_groups", JSON.stringify(unlockedGroupIds));
-  }, [unlockedGroupIds]);
-
-  useEffect(() => {
-    localStorage.setItem("sb_created_groups", JSON.stringify(createdGroupIds));
-  }, [createdGroupIds]);
-
-  // Filter groups that the current user is authorized to see
+  // Filter groups that the current device is authorized to see
   const visibleGroups = groups.filter((g) => {
     if (createdGroupIds.includes(g.id)) return true; // Creator can always see
     if (!g.passcode) return true; // Public group with no passcode
@@ -395,120 +369,66 @@ export default function App() {
     };
   }, []);
 
-  // Sync device profile from Firestore on mount & handle local migration
+  // Load device record from Firestore once on deviceId change
   useEffect(() => {
     if (!deviceId) return;
-
-    const deviceRef = doc(db, "devices", deviceId);
-
-    const syncDeviceProfile = async () => {
-      try {
-        const docSnap = await getDoc(deviceRef);
-        let cloudCreated: string[] = [];
-        let cloudUnlocked: string[] = [];
-        let cloudActiveId = "";
-        let cloudNickname = "";
-        let cloudRealName = "";
-        let cloudEmoji = "🦊";
-        let cloudMemberId = "";
-
-        if (docSnap.exists()) {
-          const data = docSnap.data();
-          cloudCreated = data.createdGroupIds || [];
-          cloudUnlocked = data.unlockedGroupIds || [];
-          cloudActiveId = data.lastActiveGroupId || "";
-          cloudNickname = data.profileNickname || "";
-          cloudRealName = data.profileRealName || "";
-          cloudEmoji = data.profileEmoji || "🦊";
-          cloudMemberId = data.profileMemberId || "";
+    let cancelled = false;
+    getDoc(doc(db, "devices", deviceId))
+      .then((snap) => {
+        if (cancelled || !snap.exists()) return;
+        const data = snap.data();
+        if (Array.isArray(data.createdGroupIds) && data.createdGroupIds.length > 0) {
+          setCreatedGroupIds((prev) => {
+            const merged = Array.from(new Set([...prev, ...data.createdGroupIds]));
+            localStorage.setItem("sb_created_groups", JSON.stringify(merged));
+            return merged;
+          });
         }
-
-        if (cloudNickname) {
-          setProfileNickname(cloudNickname);
-          localStorage.setItem("sb_profile_nickname", cloudNickname);
+        if (Array.isArray(data.unlockedGroupIds) && data.unlockedGroupIds.length > 0) {
+          setUnlockedGroupIds((prev) => {
+            const merged = Array.from(new Set([...prev, ...data.unlockedGroupIds]));
+            localStorage.setItem("sb_unlocked_groups", JSON.stringify(merged));
+            return merged;
+          });
         }
-        if (cloudRealName) {
-          setProfileRealName(cloudRealName);
-          localStorage.setItem("sb_profile_realname", cloudRealName);
+        if (data.lastActiveGroupId && !localStorage.getItem("sb_active_id")) {
+          setActiveGroupId(String(data.lastActiveGroupId));
+          localStorage.setItem("sb_active_id", String(data.lastActiveGroupId));
         }
-        if (cloudEmoji) {
-          setProfileEmoji(cloudEmoji);
-          localStorage.setItem("sb_profile_emoji", cloudEmoji);
+        if (data.profileNickname && !localStorage.getItem("sb_profile_nickname")) {
+          setProfileNickname(String(data.profileNickname));
+          localStorage.setItem("sb_profile_nickname", String(data.profileNickname));
         }
-        if (cloudMemberId) {
-          setProfileMemberId(cloudMemberId);
-          localStorage.setItem("sb_profile_member_id", cloudMemberId);
+        if (data.profileRealName && !localStorage.getItem("sb_profile_realname")) {
+          setProfileRealName(String(data.profileRealName));
+          localStorage.setItem("sb_profile_realname", String(data.profileRealName));
         }
-
-        // Merge cloud and local state to prevent losing access
-        setCreatedGroupIds((prev) => {
-          const merged = Array.from(new Set([...prev, ...cloudCreated]));
-          localStorage.setItem("sb_created_groups", JSON.stringify(merged));
-          return merged;
-        });
-
-        setUnlockedGroupIds((prev) => {
-          const merged = Array.from(new Set([...prev, ...cloudUnlocked]));
-          localStorage.setItem("sb_unlocked_groups", JSON.stringify(merged));
-          return merged;
-        });
-
-        if (cloudActiveId && !activeGroupId) {
-          setActiveGroupId(cloudActiveId);
-          localStorage.setItem("sb_active_id", cloudActiveId);
+        if (data.profileEmoji && !localStorage.getItem("sb_profile_emoji")) {
+          setProfileEmoji(String(data.profileEmoji));
+          localStorage.setItem("sb_profile_emoji", String(data.profileEmoji));
         }
-
-        // One-time migration: upload old localStorage data if present
-        const localGroupsStr = localStorage.getItem("sb_groups");
-        const localMembersStr = localStorage.getItem("sb_members");
-        const localTxsStr = localStorage.getItem("sb_txs");
-
-        if (localGroupsStr && !localStorage.getItem("sb_migrated_to_firestore")) {
-          try {
-            const localGroups = JSON.parse(localGroupsStr);
-            const localMembers = localMembersStr ? JSON.parse(localMembersStr) : [];
-            const localTxs = localTxsStr ? JSON.parse(localTxsStr) : [];
-
-            if (Array.isArray(localGroups) && localGroups.length > 0) {
-              const batch = writeBatch(db);
-              localGroups.forEach((g) => {
-                if (g.id !== "g-1") {
-                  batch.set(doc(db, "groups", g.id), g);
-                }
-              });
-              localMembers.forEach((m) => {
-                batch.set(doc(db, "members", m.id), m);
-              });
-              localTxs.forEach((t) => {
-                batch.set(doc(db, "transactions", t.id), t);
-              });
-              await batch.commit();
-              console.log("Migrated local data to cloud successfully!");
-            }
-            localStorage.setItem("sb_migrated_to_firestore", "true");
-          } catch (e) {
-            console.error("Migration error:", e);
-          }
+        if (data.profileMemberId && !localStorage.getItem("sb_profile_member_id")) {
+          setProfileMemberId(String(data.profileMemberId));
+          localStorage.setItem("sb_profile_member_id", String(data.profileMemberId));
         }
-      } catch (err) {
-        if (isFirestoreQuotaError(err)) {
-          setFirestoreQuotaExceeded(true);
-          console.warn("[Firestore] Device profile sync paused: daily read quota exceeded.");
-        } else {
-          console.error("Error syncing device profile:", err);
+      })
+      .catch((err) => {
+        if (!isFirestoreQuotaError(err)) {
+          console.warn("Error loading device record from Firestore:", err);
         }
-      }
+      });
+    return () => {
+      cancelled = true;
     };
-
-    syncDeviceProfile();
   }, [deviceId]);
 
-  // Push device profile changes to Firestore
+  // Persist device state to Firestore (debounced)
   useEffect(() => {
-    if (!deviceId) return;
-    const updateDeviceCloud = async () => {
-      try {
-        await setDoc(doc(db, "devices", deviceId), {
+    if (!deviceId || firestoreQuotaExceeded) return;
+    const timer = setTimeout(() => {
+      setDoc(
+        doc(db, "devices", deviceId),
+        {
           id: deviceId,
           createdGroupIds,
           unlockedGroupIds,
@@ -517,14 +437,27 @@ export default function App() {
           profileRealName,
           profileEmoji,
           profileMemberId,
-          updatedAt: new Date().toISOString()
-        }, { merge: true });
-      } catch (err) {
-        console.error("Error backing up device state to Firestore:", err);
-      }
-    };
-    updateDeviceCloud();
-  }, [createdGroupIds, unlockedGroupIds, activeGroupId, deviceId, profileNickname, profileRealName, profileEmoji, profileMemberId]);
+          updatedAt: new Date().toISOString(),
+        },
+        { merge: true }
+      ).catch((err) => {
+        if (!isFirestoreQuotaError(err)) {
+          console.warn("Error syncing device record:", err);
+        }
+      });
+    }, 600);
+    return () => clearTimeout(timer);
+  }, [
+    deviceId,
+    firestoreQuotaExceeded,
+    createdGroupIds,
+    unlockedGroupIds,
+    activeGroupId,
+    profileNickname,
+    profileRealName,
+    profileEmoji,
+    profileMemberId,
+  ]);
 
   // Ensure activeGroupId is always set to a visible group
   useEffect(() => {
@@ -914,7 +847,13 @@ export default function App() {
     }
   };
 
-  const handleUpdateGroupLateFee = async (lateFeePerWeek: number, lateFeeNote: string) => {
+  const handleUpdateGroupLateFee = async (
+    lateFeePerWeek: number,
+    lateFeeNote: string,
+    lateFeeMode: LateFeeMode = "flat",
+    lateFeeIncrement: number = 0,
+    lateFeeUnit: LateFeeUnit = "week"
+  ) => {
     if (!activeGroupId) return;
     if (!isLeader) {
       alert("เฉพาะหัวหน้าก๊วนเท่านั้นที่สามารถแก้ไขค่าปรับของกลุ่มได้");
@@ -923,6 +862,9 @@ export default function App() {
     try {
       await updateDoc(doc(db, "groups", activeGroupId), {
         lateFeePerWeek,
+        lateFeeMode,
+        lateFeeIncrement: lateFeeMode === "progressive" ? Math.max(0, lateFeeIncrement) : 0,
+        lateFeeUnit,
         lateFeeNote,
       });
     } catch (err) {
@@ -1079,7 +1021,8 @@ export default function App() {
       currentGroup.createdAt || new Date().toISOString(),
       currentGroup.lateFeePerWeek || 0,
       member?.initialCarryover || 0,
-      member?.customLateFee
+      member?.customLateFee,
+      getGroupLateFeeOptions(currentGroup)
     );
     const newTotal = memberCalc.totalPaidAllTime;
     const weeklyAvailable = memberCalc.currentWeekStatus.available;
@@ -1388,40 +1331,56 @@ export default function App() {
   };
 
   const handleSyncDevice = async (targetDeviceId: string): Promise<{ success: boolean; error?: string }> => {
-    if (!targetDeviceId.trim()) return { success: false, error: "กรุณาระบุรหัสเครื่องที่ต้องการเชื่อมต่อ" };
-    const cleanedId = targetDeviceId.trim().toUpperCase();
-    
+    const cleaned = targetDeviceId.trim().toUpperCase();
+    if (!cleaned || !/^[A-Z0-9_-]{3,40}$/.test(cleaned)) {
+      return { success: false, error: "กรุณาระบุรหัสอุปกรณ์ให้ถูกต้อง (อย่างน้อย 3 ตัวอักษร)" };
+    }
     try {
-      const deviceRef = doc(db, "devices", cleanedId);
-      const docSnap = await getDoc(deviceRef);
-      if (docSnap.exists()) {
-        const data = docSnap.data();
-        const cloudCreated = data.createdGroupIds || [];
-        const cloudUnlocked = data.unlockedGroupIds || [];
-        const cloudActiveId = data.lastActiveGroupId || "";
-
-        // Save target Device ID locally
-        setDeviceId(cleanedId);
-        localStorage.setItem("sb_device_id", cleanedId);
-
-        setCreatedGroupIds(cloudCreated);
-        localStorage.setItem("sb_created_groups", JSON.stringify(cloudCreated));
-
-        setUnlockedGroupIds(cloudUnlocked);
-        localStorage.setItem("sb_unlocked_groups", JSON.stringify(cloudUnlocked));
-
-        if (cloudActiveId) {
-          setActiveGroupId(cloudActiveId);
-          localStorage.setItem("sb_active_id", cloudActiveId);
-        }
-        
-        return { success: true };
-      } else {
-        return { success: false, error: "ไม่พบรหัสเครื่องนี้ในระบบ กรุณาตรวจสอบความถูกต้องอีกครั้ง" };
+      const snap = await getDoc(doc(db, "devices", cleaned));
+      if (!snap.exists()) {
+        return { success: false, error: "ไม่พบรหัสอุปกรณ์นี้ในระบบ กรุณาตรวจสอบอีกครั้ง" };
       }
+      const data = snap.data();
+      const mergedCreated = Array.from(
+        new Set([...createdGroupIds, ...(Array.isArray(data.createdGroupIds) ? data.createdGroupIds : [])])
+      );
+      const mergedUnlocked = Array.from(
+        new Set([...unlockedGroupIds, ...(Array.isArray(data.unlockedGroupIds) ? data.unlockedGroupIds : []), ...mergedCreated])
+      );
+
+      setCreatedGroupIds(mergedCreated);
+      setUnlockedGroupIds(mergedUnlocked);
+      localStorage.setItem("sb_created_groups", JSON.stringify(mergedCreated));
+      localStorage.setItem("sb_unlocked_groups", JSON.stringify(mergedUnlocked));
+
+      const nextActive = data.lastActiveGroupId || activeGroupId || mergedUnlocked[0] || "";
+      if (nextActive) {
+        setActiveGroupId(String(nextActive));
+        localStorage.setItem("sb_active_id", String(nextActive));
+      }
+      if (data.profileNickname) {
+        setProfileNickname(String(data.profileNickname));
+        localStorage.setItem("sb_profile_nickname", String(data.profileNickname));
+      }
+      if (data.profileRealName) {
+        setProfileRealName(String(data.profileRealName));
+        localStorage.setItem("sb_profile_realname", String(data.profileRealName));
+      }
+      if (data.profileEmoji) {
+        setProfileEmoji(String(data.profileEmoji));
+        localStorage.setItem("sb_profile_emoji", String(data.profileEmoji));
+      }
+      if (data.profileMemberId) {
+        setProfileMemberId(String(data.profileMemberId));
+        localStorage.setItem("sb_profile_member_id", String(data.profileMemberId));
+      }
+
+      setDeviceId(cleaned);
+      localStorage.setItem("sb_device_id", cleaned);
+      return { success: true };
     } catch (err) {
       console.error("Error syncing device:", err);
-      return { success: false, error: "เกิดข้อผิดพลาดในการเชื่อมต่อระบบคลาวด์" };
+      return { success: false, error: "ไม่สามารถดึงข้อมูลจากรหัสเครื่องได้ในขณะนี้" };
     }
   };
 
@@ -1430,13 +1389,28 @@ export default function App() {
     if (!trimmed) {
       return { success: false, error: "กรุณาระบุรหัสจำเครื่องที่ถูกต้อง" };
     }
-    if (trimmed.length < 3) {
-      return { success: false, error: "รหัสจำเครื่องต้องมีอย่างน้อย 3 ตัวอักษรขึ้นไป" };
+    if (trimmed.length < 3 || !/^[A-Z0-9_-]{3,40}$/.test(trimmed)) {
+      return { success: false, error: "รหัสจำเครื่องต้องมีอย่างน้อย 3 ตัวอักษร (ตัวอักษรภาษาอังกฤษ ตัวเลข _ หรือ -)" };
     }
-    
+
     try {
       setDeviceId(trimmed);
       localStorage.setItem("sb_device_id", trimmed);
+      await setDoc(
+        doc(db, "devices", trimmed),
+        {
+          id: trimmed,
+          createdGroupIds,
+          unlockedGroupIds,
+          lastActiveGroupId: activeGroupId,
+          profileNickname,
+          profileRealName,
+          profileEmoji,
+          profileMemberId,
+          updatedAt: new Date().toISOString(),
+        },
+        { merge: true }
+      );
       return { success: true };
     } catch (err) {
       console.error("Error changing device key:", err);
@@ -1519,7 +1493,10 @@ export default function App() {
         {
           name: editGroupName.trim(),
           targetAmountPerMember: editTargetAmount,
-          lateFeePerWeek: editLateFeePerWeek,
+          lateFeePerWeek: Math.max(0, Number(editLateFeePerWeek) || 0),
+          lateFeeMode: editLateFeeMode,
+          lateFeeIncrement: editLateFeeMode === "progressive" ? Math.max(0, Number(editLateFeeIncrement) || 0) : 0,
+          lateFeeUnit: editLateFeeUnit,
           lateFeeNote: editLateFeeNote.trim(),
           description: editGroupDesc.trim(),
           passcode: editGroupPasscode.trim(),
@@ -1937,6 +1914,9 @@ export default function App() {
     setEditGroupName(group.name);
     setEditTargetAmount(group.targetAmountPerMember);
     setEditLateFeePerWeek(group.lateFeePerWeek || 0);
+    setEditLateFeeMode(group.lateFeeMode === "progressive" ? "progressive" : "flat");
+    setEditLateFeeIncrement(group.lateFeeIncrement || 0);
+    setEditLateFeeUnit(group.lateFeeUnit === "day" ? "day" : "week");
     setEditLateFeeNote(group.lateFeeNote || "");
     setEditGroupDesc(group.description || "");
     setEditGroupPasscode(group.passcode || "");
@@ -2008,7 +1988,8 @@ export default function App() {
         activeGroup.createdAt || new Date().toISOString(),
         activeGroup.lateFeePerWeek || 0,
         member.initialCarryover || 0,
-        member.customLateFee
+        member.customLateFee,
+        getGroupLateFeeOptions(activeGroup)
       );
       if (carry.currentWeekStatus.deficit > 0) {
         debt = roundBaht(debt + carry.currentWeekStatus.deficit);
@@ -2376,6 +2357,9 @@ export default function App() {
                   transactions={activeTransactions}
                   targetAmountPerMember={activeGroup.targetAmountPerMember}
                   lateFeePerWeek={activeGroup.lateFeePerWeek || 0}
+                  lateFeeMode={activeGroup.lateFeeMode || "flat"}
+                  lateFeeIncrement={activeGroup.lateFeeIncrement || 0}
+                  lateFeeUnit={activeGroup.lateFeeUnit || "week"}
                   lateFeeNote={activeGroup.lateFeeNote || ""}
                   groupCreatedAt={activeGroup.createdAt}
                   onAddMember={handleAddMember}
@@ -2383,6 +2367,7 @@ export default function App() {
                   onEditMember={handleEditMember}
                   onUpdateMemberCustomLateFee={handleUpdateMemberCustomLateFee}
                   onUpdateLateFee={handleUpdateGroupLateFee}
+                  onOpenGroupSettings={openGroupSettingsModal}
                   onBroadcastOverdueToDiscord={() => {
                     if (activeGroup.discordOverdueWebhookUrl) {
                       handleBroadcastOverdueList("current");
@@ -2929,20 +2914,131 @@ export default function App() {
                         <span>2. ตั้งค่าปรับจ่ายล่าช้า</span>
                       </h4>
 
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      {/* Mode Selector: คงที่ vs ขั้นบันได */}
+                      <div className="space-y-1.5">
+                        <label className="block text-xs font-semibold text-slate-300">
+                          รูปแบบการคิดค่าปรับ
+                        </label>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setEditLateFeeMode("flat")}
+                            className={`text-left p-2.5 rounded-xl border transition cursor-pointer ${
+                              editLateFeeMode === "flat"
+                                ? "bg-rose-500/15 border-rose-500/50 text-rose-200 shadow-sm"
+                                : "bg-slate-900/70 border-slate-800 text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                            }`}
+                          >
+                            <div className="text-xs font-bold flex items-center justify-between">
+                              <span>ปรับคงที่ (แบบเดิม)</span>
+                              {editLateFeeMode === "flat" && <Check className="w-3.5 h-3.5 text-rose-400" />}
+                            </div>
+                            <p className="text-[10px] text-slate-400 mt-0.5">
+                              ปรับเท่าเดิมทุกรอบที่ค้างจ่าย
+                            </p>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => setEditLateFeeMode("progressive")}
+                            className={`text-left p-2.5 rounded-xl border transition cursor-pointer ${
+                              editLateFeeMode === "progressive"
+                                ? "bg-amber-500/15 border-amber-500/50 text-amber-200 shadow-sm"
+                                : "bg-slate-900/70 border-slate-800 text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                            }`}
+                          >
+                            <div className="text-xs font-bold flex items-center justify-between">
+                              <span>ปรับขั้นบันได (บวกเพิ่มเมื่อค้างต่อ)</span>
+                              {editLateFeeMode === "progressive" && <Check className="w-3.5 h-3.5 text-amber-400" />}
+                            </div>
+                            <p className="text-[10px] text-slate-400 mt-0.5">
+                              รอบแรกปรับเท่านี้ ยังไม่จ่ายบวกเพิ่มจากเก่าไปเรื่อยๆ
+                            </p>
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Unit Selector: รายสัปดาห์ vs รายวัน */}
+                      <div className="space-y-1.5">
+                        <label className="block text-xs font-semibold text-slate-300">
+                          ระยะเวลาคิดค่าปรับ
+                        </label>
+                        <div className="grid grid-cols-2 gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setEditLateFeeUnit("week")}
+                            className={`py-2 px-3 rounded-xl border text-xs font-semibold transition cursor-pointer flex items-center justify-center gap-1.5 ${
+                              editLateFeeUnit === "week"
+                                ? "bg-slate-800 border-amber-400/60 text-amber-300 shadow-sm"
+                                : "bg-slate-900/70 border-slate-800 text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                            }`}
+                          >
+                            <span>รายสัปดาห์ (ทุกจันทร์)</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEditLateFeeUnit("day")}
+                            className={`py-2 px-3 rounded-xl border text-xs font-semibold transition cursor-pointer flex items-center justify-center gap-1.5 ${
+                              editLateFeeUnit === "day"
+                                ? "bg-slate-800 border-amber-400/60 text-amber-300 shadow-sm"
+                                : "bg-slate-900/70 border-slate-800 text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                            }`}
+                          >
+                            <span>รายวัน (ทุกวันที่ยังค้าง)</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className={`grid grid-cols-1 ${editLateFeeMode === "progressive" ? "sm:grid-cols-2" : "sm:grid-cols-2"} gap-3`}>
                         <div>
                           <label className="block text-xs font-semibold text-slate-300 mb-1">
-                            ⚡ ค่าปรับล่าช้า (บาท / สัปดาห์)
+                            {editLateFeeMode === "progressive"
+                              ? `⚡ ${editLateFeeUnit === "day" ? "วันแรก" : "อาทิตย์แรก"}ปรับ (บาท)`
+                              : `⚡ ค่าปรับล่าช้า (บาท / ${editLateFeeUnit === "day" ? "วัน" : "สัปดาห์"})`}
                           </label>
                           <input
                             type="number"
                             min={0}
+                            step="any"
                             value={editLateFeePerWeek}
-                            onChange={(e) => setEditLateFeePerWeek(Number(e.target.value))}
+                            onChange={(e) => setEditLateFeePerWeek(Math.max(0, Number(e.target.value) || 0))}
                             placeholder="เช่น 20, 50 (0 = ไม่มีค่าปรับ)"
                             className="w-full px-3.5 py-2 bg-slate-900 border border-slate-800 rounded-xl text-xs font-mono focus:outline-none focus:border-rose-400 text-rose-400 font-bold transition shadow-inner"
                           />
                         </div>
+
+                        {editLateFeeMode === "progressive" ? (
+                          <div>
+                            <label className="block text-xs font-semibold text-amber-300 mb-1">
+                              📈 หากยังไม่จ่าย บวกเพิ่มจากเก่า (บาท/{editLateFeeUnit === "day" ? "วัน" : "สัปดาห์"})
+                            </label>
+                            <input
+                              type="number"
+                              min={0}
+                              step="any"
+                              value={editLateFeeIncrement}
+                              onChange={(e) => setEditLateFeeIncrement(Math.max(0, Number(e.target.value) || 0))}
+                              placeholder="เช่น 10, 20"
+                              className="w-full px-3.5 py-2 bg-slate-900 border border-amber-500/40 rounded-xl text-xs font-mono focus:outline-none focus:border-amber-400 text-amber-300 font-bold transition shadow-inner"
+                            />
+                          </div>
+                        ) : (
+                          <div>
+                            <label className="block text-xs font-semibold text-slate-300 mb-1">
+                              เงื่อนไข / หมายเหตุค่าปรับ
+                            </label>
+                            <input
+                              type="text"
+                              value={editLateFeeNote}
+                              onChange={(e) => setEditLateFeeNote(e.target.value)}
+                              placeholder="เช่น ปรับถ้าจ่ายเกินวันอาทิตย์"
+                              className="w-full px-3.5 py-2 bg-slate-900 border border-slate-800 rounded-xl text-xs focus:outline-none focus:border-rose-400 text-slate-200 transition shadow-inner"
+                            />
+                          </div>
+                        )}
+                      </div>
+
+                      {editLateFeeMode === "progressive" && (
                         <div>
                           <label className="block text-xs font-semibold text-slate-300 mb-1">
                             เงื่อนไข / หมายเหตุค่าปรับ
@@ -2951,19 +3047,32 @@ export default function App() {
                             type="text"
                             value={editLateFeeNote}
                             onChange={(e) => setEditLateFeeNote(e.target.value)}
-                            placeholder="เช่น ปรับถ้าจ่ายเกินวันอาทิตย์"
+                            placeholder="เช่น จ่ายครบเมื่อไหร่ค่าปรับรีเซ็ตกลับเป็นรอบแรก"
                             className="w-full px-3.5 py-2 bg-slate-900 border border-slate-800 rounded-xl text-xs focus:outline-none focus:border-rose-400 text-slate-200 transition shadow-inner"
                           />
                         </div>
-                      </div>
+                      )}
 
-                      <div className="text-[11px] text-slate-300/90 leading-relaxed font-sans bg-slate-900/80 border border-slate-800 px-3.5 py-2.5 rounded-xl">
+                      <div className="text-[11px] text-slate-300/90 leading-relaxed font-sans bg-slate-900/80 border border-slate-800 px-3.5 py-2.5 rounded-xl space-y-1.5">
                         <p className="flex items-center gap-1.5 font-semibold text-rose-300">
                           <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
                           <span>
-                            กฎค่าปรับ: ปรับสัปดาห์ละ {editLateFeePerWeek || 0} บาท ตัดรอบคิดค่าปรับทุกวันจันทร์ เวลา 00:00 น.
+                            กฎค่าปรับ: {formatLateFeeRuleText(editLateFeePerWeek, {
+                              mode: editLateFeeMode,
+                              increment: editLateFeeIncrement,
+                              unit: editLateFeeUnit,
+                            })}
                           </span>
                         </p>
+                        {(editLateFeePerWeek || 0) > 0 && (
+                          <p className="text-[10px] text-slate-400 font-mono tabular-nums">
+                            {editLateFeeMode === "progressive"
+                              ? `ตัวอย่างรอบค้าง: ${editLateFeeUnit === "day" ? "วันที่" : "อาทิตย์ที่"} 1 (+฿${editLateFeePerWeek}) → ${editLateFeeUnit === "day" ? "วันที่" : "อาทิตย์ที่"} 2 (+฿${roundBaht(editLateFeePerWeek + editLateFeeIncrement)}) → ${editLateFeeUnit === "day" ? "วันที่" : "อาทิตย์ที่"} 3 (+฿${roundBaht(editLateFeePerWeek + editLateFeeIncrement * 2)})`
+                              : editLateFeeUnit === "day"
+                              ? `ตัวอย่าง: ค้าง 1 วัน +฿${editLateFeePerWeek} • ค้าง 3 วัน +฿${roundBaht(editLateFeePerWeek * 3)} (หยุดคิดทันทีเมื่อโอนครบ)`
+                              : "ตัดรอบคิดค่าปรับอัตโนมัติทุกวันจันทร์ เวลา 00:00 น."}
+                          </p>
+                        )}
                       </div>
                     </div>
 
@@ -3801,7 +3910,7 @@ export default function App() {
                                         </span>
                                       ) : m.customLateFee !== undefined && m.customLateFee > 0 ? (
                                         <span className="text-[9px] font-sans font-bold text-rose-300 bg-rose-500/10 border border-rose-500/25 px-1.5 py-0.2 rounded shrink-0">
-                                          ⚡ ปรับ ฿{m.customLateFee}/สัปดาห์
+                                          ⚡ ปรับ ฿{m.customLateFee}/{activeGroup?.lateFeeUnit === "day" ? "วัน" : "สัปดาห์"}
                                         </span>
                                       ) : null}
                                       {m.discordUserId && (
@@ -3978,7 +4087,7 @@ export default function App() {
                     <div className="bg-slate-950/40 border border-slate-800/60 rounded-xl p-3.5 text-xs text-slate-400 space-y-1">
                       <p className="font-bold text-slate-300">💡 ข้อมูลการตั้งค่าปัจจุบันของกลุ่ม</p>
                       <p>• ยอดส่งเป้าหมาย: <span className="text-emerald-400 font-mono font-bold">฿{activeGroup?.targetAmountPerMember.toLocaleString("th-TH")}</span> / คน / สัปดาห์</p>
-                      <p>• กฎค่าปรับ: หากจ่ายช้าจะถูกปรับ <span className="text-rose-400 font-mono font-bold">฿{activeGroup?.lateFeePerWeek || 0}</span> บาท คิดค่าปรับอัตโนมัติทุกๆวันจันทร์ เวลา 00:00 น.</p>
+                      <p>• กฎค่าปรับ: <span className="text-rose-400 font-semibold">{formatLateFeeRuleText(activeGroup?.lateFeePerWeek || 0, getGroupLateFeeOptions(activeGroup))}</span></p>
                       {activeGroup?.coLeaders && activeGroup.coLeaders.length > 0 && (
                         <p>• หัวหน้าก๊วนร่วม: <span className="text-amber-400 font-bold">{activeGroup.coLeaders.join(", ")}</span></p>
                       )}

@@ -11,8 +11,9 @@
     "lint": "tsc --noEmit"
   },
   "dependencies": {
-    "@google/genai": "^2.4.0",
+    "@google/genai": "^3.6.1",
     "@tailwindcss/vite": "^4.1.14",
+    "@types/nodemailer": "^8.0.2",
     "@vitejs/plugin-react": "^5.0.4",
     "discord.js": "^14.27.0",
     "dotenv": "^17.2.3",
@@ -21,6 +22,7 @@
     "heic-convert": "^2.1.0",
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",
+    "nodemailer": "^10.6.1",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
     "vite": "^6.2.3"

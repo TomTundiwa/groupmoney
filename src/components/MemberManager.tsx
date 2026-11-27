@@ -1,8 +1,8 @@
 import React, { useState } from "react";
-import { Member, Transaction } from "../types";
+import { LateFeeMode, LateFeeUnit, Member, Transaction } from "../types";
 import { Users, Plus, Search, ChevronRight, UserCheck, AlertTriangle, Sparkles, Trash2, Lock, Edit2, Check, X, Calendar, Clock, Landmark, CreditCard, Info, Award, ArrowRightLeft, Coins, History, FileImage, BellRing, ShieldAlert, LayoutGrid, List, AppWindow } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
-import { calculateMemberCarryover, MemberCarryoverResult, roundBaht, toAmount } from "../lib/carryover";
+import { calculateMemberCarryover, formatLateFeeRuleText, MemberCarryoverResult, roundBaht, toAmount } from "../lib/carryover";
 import SlipImageViewerModal from "./SlipImageViewerModal";
 
 interface MemberManagerProps {
@@ -10,6 +10,9 @@ interface MemberManagerProps {
   transactions: Transaction[];
   targetAmountPerMember: number;
   lateFeePerWeek?: number;
+  lateFeeMode?: LateFeeMode;
+  lateFeeIncrement?: number;
+  lateFeeUnit?: LateFeeUnit;
   lateFeeNote?: string;
   groupCreatedAt: string;
   onAddMember: (name: string, nickname: string) => void;
@@ -26,6 +29,7 @@ interface MemberManagerProps {
   ) => void;
   onUpdateMemberCustomLateFee?: (memberId: string, customLateFee: number | undefined) => Promise<void> | void;
   onUpdateLateFee?: (lateFeePerWeek: number, lateFeeNote: string) => void;
+  onOpenGroupSettings?: () => void;
   onBroadcastOverdueToDiscord?: () => void;
   hasOverdueWebhook?: boolean;
   isLeader?: boolean;
@@ -40,6 +44,9 @@ export default function MemberManager({
   transactions,
   targetAmountPerMember,
   lateFeePerWeek = 0,
+  lateFeeMode = "flat",
+  lateFeeIncrement = 0,
+  lateFeeUnit = "week",
   lateFeeNote = "",
   groupCreatedAt,
   onAddMember,
@@ -47,6 +54,7 @@ export default function MemberManager({
   onEditMember,
   onUpdateMemberCustomLateFee,
   onUpdateLateFee,
+  onOpenGroupSettings,
   onBroadcastOverdueToDiscord,
   hasOverdueWebhook = false,
   isLeader = false,
@@ -138,6 +146,13 @@ export default function MemberManager({
     setShowAddForm(false);
   };
 
+  const feeUnitLabel = lateFeeUnit === "day" ? "วัน" : "สัปดาห์";
+  const lateFeeOptions = {
+    mode: lateFeeMode,
+    increment: lateFeeIncrement,
+    unit: lateFeeUnit,
+  };
+
   // Compute payment statistics for each member with weekly rollover/carryover
   const memberListWithStats = members.map((member) => {
     const carryoverResult = calculateMemberCarryover(
@@ -147,7 +162,8 @@ export default function MemberManager({
       groupCreatedAt,
       lateFeePerWeek,
       member.initialCarryover || 0,
-      member.customLateFee
+      member.customLateFee,
+      lateFeeOptions
     );
     const memberTxs = transactions.filter((t) => t.memberId === member.id);
 
@@ -302,21 +318,32 @@ export default function MemberManager({
 
       {/* Concise Late Fee Rule Banner */}
       {lateFeePerWeek > 0 && (
-        <div className="mb-3.5 bg-rose-500/10 border border-rose-500/25 text-rose-300 text-xs py-2 px-3.5 rounded-xl flex items-center justify-between gap-2 font-sans flex-wrap">
+        <div className="mb-3.5 bg-rose-500/10 border border-rose-500/25 text-rose-300 text-xs py-2.5 px-3.5 rounded-xl flex items-center justify-between gap-2 font-sans flex-wrap">
           <div className="flex items-center gap-2">
             <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
             <span>
-              หากจ่ายช้าจะถูกปรับ{" "}
-              <strong className="text-rose-400 font-mono font-bold">฿{lateFeePerWeek.toLocaleString("th-TH")}</strong>{" "}
-              บาท/สัปดาห์
-              <span className="text-slate-400 ml-1.5">(คิดค่าปรับอัตโนมัติทุกๆวันจันทร์ 00:00 น.)</span>
+              {formatLateFeeRuleText(lateFeePerWeek, lateFeeOptions)}
+              <span className="text-slate-400 ml-1.5">
+                ({lateFeeUnit === "day" ? "เริ่มคิดรายวันหลังเลยวันจันทร์ 00:00 น. จนกว่าจะโอนครบ" : "ตัดรอบคิดค่าปรับทุกวันจันทร์ 00:00 น."})
+              </span>
             </span>
           </div>
-          {lateFeeNote && (
-            <span className="text-[11px] text-slate-400 italic">
-              เงื่อนไข: {lateFeeNote}
-            </span>
-          )}
+          <div className="flex items-center gap-2">
+            {lateFeeNote && (
+              <span className="text-[11px] text-slate-400 italic">
+                เงื่อนไข: {lateFeeNote}
+              </span>
+            )}
+            {isLeader && onOpenGroupSettings && (
+              <button
+                type="button"
+                onClick={onOpenGroupSettings}
+                className="text-[11px] font-semibold text-amber-300 hover:text-amber-200 bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 px-2.5 py-1 rounded-lg transition cursor-pointer shrink-0"
+              >
+                ปรับแก้กฎค่าปรับ
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -493,7 +520,7 @@ export default function MemberManager({
                   </div>
                   <div>
                     <div className="flex items-center justify-between mb-0.5">
-                      <label className="block text-[9px] text-rose-400 font-semibold">ค่าปรับเฉพาะคน (฿/สัปดาห์)</label>
+                      <label className="block text-[9px] text-rose-400 font-semibold">ค่าปรับเฉพาะคน (฿/{feeUnitLabel})</label>
                       <div className="flex items-center gap-1">
                         <button
                           type="button"
@@ -803,7 +830,7 @@ export default function MemberManager({
                   </div>
                   <div>
                     <div className="flex items-center justify-between mb-0.5">
-                      <label className="block text-[9px] text-rose-400 font-semibold">ค่าปรับเฉพาะคน (฿/สัปดาห์)</label>
+                      <label className="block text-[9px] text-rose-400 font-semibold">ค่าปรับเฉพาะคน (฿/{feeUnitLabel})</label>
                       <div className="flex items-center gap-1">
                         <button
                           type="button"
@@ -957,9 +984,9 @@ export default function MemberManager({
                             }
                           }}
                           className={`text-[9px] font-sans font-bold text-rose-300 bg-rose-500/15 border border-rose-500/30 px-1.5 py-0.5 rounded shrink-0 flex items-center gap-0.5 ${isLeader ? "hover:bg-rose-500/25 cursor-pointer" : ""}`}
-                          title={isLeader ? "คลิกเพื่อแก้ไขค่าปรับเฉพาะคน" : `ค่าปรับเฉพาะบุคคล ฿${m.customLateFee}/สัปดาห์`}
+                          title={isLeader ? "คลิกเพื่อแก้ไขค่าปรับเฉพาะคน" : `ค่าปรับเฉพาะบุคคล ฿${m.customLateFee}/${feeUnitLabel}`}
                         >
-                          ⚡ ปรับเฉพาะคน ฿{m.customLateFee}/สัปดาห์
+                          ⚡ ปรับเฉพาะคน ฿{m.customLateFee}/{feeUnitLabel}
                         </button>
                       ) : null}
                       {m.name !== m.nickname && (
@@ -1240,12 +1267,14 @@ export default function MemberManager({
                           </div>
 
                           {week.lateFee > 0 && (
-                            <div className="bg-rose-500/10 border border-rose-500/25 text-rose-300 text-[10px] py-1 px-2 rounded-lg flex items-center justify-between">
+                            <div className="bg-rose-500/10 border border-rose-500/25 text-rose-300 text-[10px] py-1 px-2 rounded-lg flex items-center justify-between gap-2 flex-wrap">
                               <span className="flex items-center gap-1 font-semibold">
-                                <AlertTriangle className="w-3 h-3 text-rose-400" />
-                                <span>ค่าปรับจ่ายล่าช้าในสัปดาห์นี้:</span>
+                                <AlertTriangle className="w-3 h-3 text-rose-400 shrink-0" />
+                                <span>
+                                  ค่าปรับจ่ายล่าช้าในสัปดาห์นี้{week.lateFeeDetail ? ` (${week.lateFeeDetail})` : ""}:
+                                </span>
                               </span>
-                              <strong className="font-mono text-rose-400">+฿{week.lateFee}</strong>
+                              <strong className="font-mono text-rose-400">+฿{week.lateFee.toLocaleString("th-TH")}</strong>
                             </div>
                           )}
 
@@ -1277,21 +1306,21 @@ export default function MemberManager({
                       </span>
                     ) : selectedMember.customLateFee !== undefined && selectedMember.customLateFee > 0 ? (
                       <span className="text-[10px] font-sans font-bold text-rose-300 bg-rose-500/10 border border-rose-500/30 px-2 py-0.5 rounded-full">
-                        ⚡ ปรับ ฿{selectedMember.customLateFee}/สัปดาห์
+                        ⚡ ปรับ ฿{selectedMember.customLateFee}/{feeUnitLabel}
                       </span>
                     ) : (
                       <span className="text-[10px] font-sans font-medium text-slate-400 bg-slate-800/80 border border-slate-700 px-2 py-0.5 rounded-full">
-                        ใช้ตามก๊วน (฿{lateFeePerWeek}/สัปดาห์)
+                        ใช้ตามก๊วน (฿{lateFeePerWeek}/{feeUnitLabel})
                       </span>
                     )}
                   </div>
 
                   <p className="text-slate-400 text-[11px] leading-relaxed font-sans">
                     {selectedMember.customLateFee === 0
-                      ? `สมาชิกท่านนี้ได้รับการยกเว้นค่าปรับ (เมื่อมียอดค้างชำระในสัปดาห์ถัดไปจะไม่ถูกบวกค่าปรับ)`
+                      ? `สมาชิกท่านนี้ได้รับการยกเว้นค่าปรับ (เมื่อมียอดค้างชำระจะไม่ถูกบวกค่าปรับ)`
                       : selectedMember.customLateFee !== undefined && selectedMember.customLateFee > 0
-                      ? `สมาชิกท่านนี้ถูกตั้งค่าปรับพิเศษไว้ที่ ฿${selectedMember.customLateFee} ต่อสัปดาห์ (แทนค่าปรับเริ่มต้นของก๊วน ฿${lateFeePerWeek})`
-                      : `ปัจจุบันสมาชิกท่านนี้คิดค่าปรับตามอัตรามาตรฐานของก๊วน ฿${lateFeePerWeek} ต่อสัปดาห์`}
+                      ? `สมาชิกท่านนี้ถูกตั้งค่าปรับเริ่มต้นพิเศษไว้ที่ ฿${selectedMember.customLateFee} ต่อ${feeUnitLabel} (แทนค่าปรับเริ่มต้นของก๊วน ฿${lateFeePerWeek})`
+                      : `ปัจจุบันสมาชิกท่านนี้คิดค่าปรับตามกฎของก๊วน: ${formatLateFeeRuleText(lateFeePerWeek, lateFeeOptions)}`}
                   </p>
 
                   {isLeader && (

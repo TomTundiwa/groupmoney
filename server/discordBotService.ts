@@ -1,7 +1,7 @@
 import { Client, GatewayIntentBits } from "discord.js";
 import { db } from "../src/lib/firebase";
 import { collection, getDocs, query, where, doc, getDoc, updateDoc, deleteField } from "firebase/firestore";
-import { calculateMemberCarryover, getMondayOfDate, parseTxDateTime, roundBaht, toAmount } from "../src/lib/carryover";
+import { calculateMemberCarryover, formatLateFeeRuleText, getGroupLateFeeOptions, getMondayOfDate, parseTxDateTime, roundBaht, toAmount } from "../src/lib/carryover";
 import { Group, Member, Transaction } from "../src/types";
 
 export interface DiscordEmbed {
@@ -46,6 +46,8 @@ export function buildCheckEmbed(
     };
   }
 
+  const lateFeeOptions = getGroupLateFeeOptions(group);
+
   // Pre-check if previous week exists
   const firstMemberCalc = calculateMemberCarryover(
     members[0].id,
@@ -54,7 +56,8 @@ export function buildCheckEmbed(
     group.createdAt,
     lateFeePerWeek,
     members[0].initialCarryover || 0,
-    members[0].customLateFee
+    members[0].customLateFee,
+    lateFeeOptions
   );
 
   if (isPrevious && firstMemberCalc.weeksHistory.length < 2) {
@@ -85,7 +88,8 @@ export function buildCheckEmbed(
       group.createdAt,
       lateFeePerWeek,
       member.initialCarryover || 0,
-      member.customLateFee
+      member.customLateFee,
+      lateFeeOptions
     );
 
     const weeksCount = calc.weeksHistory.length;
@@ -194,7 +198,7 @@ export function buildCheckEmbed(
 
   return {
     title,
-    description: `📅 ${periodLabel}: **${targetWeekLabel}**${cycleDetails}\n🎯 เป้าหมายคนละ: **฿${formatBaht(targetPerMember)}**${lateFeePerWeek > 0 ? ` (ค่าปรับจ่ายช้า ฿${formatBaht(lateFeePerWeek)}/สัปดาห์)` : ""}\n💰 ยอดเงินรวมกองกลางทั้งหมด: **฿${formatBaht(totalFundBalance)}**`,
+    description: `📅 ${periodLabel}: **${targetWeekLabel}**${cycleDetails}\n🎯 เป้าหมายคนละ: **฿${formatBaht(targetPerMember)}**${lateFeePerWeek > 0 ? ` (${formatLateFeeRuleText(lateFeePerWeek, lateFeeOptions)})` : ""}\n💰 ยอดเงินรวมกองกลางทั้งหมด: **฿${formatBaht(totalFundBalance)}**`,
     color: embedColor,
     fields: [
       {
@@ -255,6 +259,8 @@ export function buildOverdueEmbed(
     };
   }
 
+  const lateFeeOptions = getGroupLateFeeOptions(group);
+
   // Calculate carryover and debt status for each member
   const memberStatuses = members.map((member) => {
     const calc = calculateMemberCarryover(
@@ -264,7 +270,8 @@ export function buildOverdueEmbed(
       group.createdAt,
       lateFeePerWeek,
       member.initialCarryover || 0,
-      member.customLateFee
+      member.customLateFee,
+      lateFeeOptions
     );
 
     const weeksCount = calc.weeksHistory.length;
@@ -464,7 +471,8 @@ export function buildBalanceEmbed(
         group.createdAt,
         group.lateFeePerWeek || 0,
         member.initialCarryover || 0,
-        member.customLateFee
+        member.customLateFee,
+        getGroupLateFeeOptions(group)
       );
       return sum + Math.min(targetPerMember, Math.max(0, calc.currentWeekStatus.available));
     }, 0)
@@ -555,7 +563,8 @@ export function buildMemberPersonalStatusEmbed(
     group.createdAt,
     lateFeePerWeek,
     member.initialCarryover || 0,
-    member.customLateFee
+    member.customLateFee,
+    getGroupLateFeeOptions(group)
   );
 
   const curStatus = calc.currentWeekStatus;

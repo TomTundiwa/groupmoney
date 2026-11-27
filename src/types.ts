@@ -1,8 +1,14 @@
+export type LateFeeMode = "flat" | "progressive";
+export type LateFeeUnit = "week" | "day";
+
 export interface Group {
   id: string;
   name: string;
   targetAmountPerMember: number;
-  lateFeePerWeek?: number; // ค่าปรับจ่ายล่าช้า (บาท / สัปดาห์)
+  lateFeePerWeek?: number; // ค่าปรับจ่ายล่าช้าเริ่มต้น (บาท / รอบ)
+  lateFeeMode?: LateFeeMode; // รูปแบบค่าปรับ: flat = คงที่, progressive = บวกเพิ่มเมื่อยังไม่จ่าย
+  lateFeeIncrement?: number; // จำนวนเงินที่บวกเพิ่มจากค่าปรับเดิมในรอบถัดไป (บาท)
+  lateFeeUnit?: LateFeeUnit; // หน่วยรอบคิดค่าปรับ: week = รายสัปดาห์, day = รายวัน
   lateFeeNote?: string; // เงื่อนไข/คำอธิบายค่าปรับจ่ายช้า
   description?: string;
   passcode?: string; // Optional passcode to join and see the group
@@ -81,3 +87,4 @@ export interface ParsedSlipResult {
   isSuccess: boolean;
   method?: string;
 }
+

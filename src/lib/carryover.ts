@@ -1,6 +1,44 @@
-import { Transaction } from "../types";
+import { Group, LateFeeMode, LateFeeUnit, Transaction } from "../types";
 
 export const BANGKOK_OFFSET_MS = 7 * 60 * 60 * 1000;
+
+export interface LateFeeOptions {
+  mode?: LateFeeMode;
+  increment?: number;
+  unit?: LateFeeUnit;
+  nowMs?: number;
+}
+
+export function getGroupLateFeeOptions(
+  group?: Pick<Group, "lateFeeMode" | "lateFeeIncrement" | "lateFeeUnit"> | null
+): LateFeeOptions {
+  return {
+    mode: group?.lateFeeMode === "progressive" ? "progressive" : "flat",
+    increment: Math.max(0, roundBaht(toAmount(group?.lateFeeIncrement ?? 0))),
+    unit: group?.lateFeeUnit === "day" ? "day" : "week",
+  };
+}
+
+export function formatLateFeeRuleText(baseAmount: number, options?: LateFeeOptions): string {
+  const safeBase = Math.max(0, roundBaht(toAmount(baseAmount)));
+  if (safeBase <= 0) {
+    return "ไม่มีค่าปรับจ่ายช้า";
+  }
+  const mode: LateFeeMode = options?.mode === "progressive" ? "progressive" : "flat";
+  const unit: LateFeeUnit = options?.unit === "day" ? "day" : "week";
+  const increment = Math.max(0, roundBaht(toAmount(options?.increment ?? 0)));
+  const unitLabel = unit === "day" ? "วัน" : "สัปดาห์";
+  const firstPeriodLabel = unit === "day" ? "วันแรก" : "อาทิตย์แรก";
+
+  if (mode === "progressive" && increment > 0) {
+    const step1 = safeBase;
+    const step2 = roundBaht(safeBase + increment);
+    const step3 = roundBaht(safeBase + increment * 2);
+    return `${firstPeriodLabel}ปรับ ฿${step1.toLocaleString("th-TH")} หากยังไม่จ่ายบวกเพิ่ม${unitLabel}ละ +฿${increment.toLocaleString("th-TH")} (฿${step1.toLocaleString("th-TH")} → ฿${step2.toLocaleString("th-TH")} → ฿${step3.toLocaleString("th-TH")})`;
+  }
+
+  return `ปรับคงที่ ฿${safeBase.toLocaleString("th-TH")}/${unitLabel}`;
+}
 
 export function toAmount(value: unknown): number {
   if (typeof value === "number") {
@@ -29,6 +67,7 @@ export interface WeekCarryoverData {
   rawPaid: number;          // Actual amount paid in this specific week
   carriedIn: number;        // Carried over from the previous week
   lateFee: number;          // ค่าปรับจ่ายล่าช้าสำหรับสัปดาห์นี้
+  lateFeeDetail?: string;   // รายละเอียดรอบค่าปรับ เช่น รอบที่ 2 หรือ ค้าง 3 วัน
   lateFeeAccumulated: number; // ค่าปรับสะสมที่ยังค้างอยู่ในยอดหนี้
   available: number;        // rawPaid + carriedIn - lateFee
   target: number;           // targetAmountPerMember
@@ -245,11 +284,12 @@ export function formatThaiShortDate(d: Date): string {
 
 export function generateWeeks(
   groupCreatedAt: string,
-  transactions: Transaction[]
+  transactions: Transaction[],
+  nowMs?: number
 ): { label: string; cycleLabel: string; startDate: Date; endDate: Date }[] {
   const earliestDate = getEarliestDate(groupCreatedAt, transactions);
   let startMonday = getMondayOfDate(earliestDate);
-  const currentMonday = getMondayOfDate(new Date());
+  const currentMonday = getMondayOfDate(nowMs !== undefined ? new Date(nowMs) : new Date());
 
   // Cap: If group creation date is in the future, cap startMonday to currentMonday
   if (startMonday.getTime() > currentMonday.getTime()) {
@@ -317,20 +357,29 @@ export function calculateMemberCarryover(
   groupCreatedAt: string,
   lateFeePerWeek: number = 0,
   initialCarryover: number = 0,
-  customLateFee?: number
+  customLateFee?: number,
+  lateFeeOptions?: LateFeeOptions
 ): MemberCarryoverResult {
   const safeTarget = Math.max(0, roundBaht(toAmount(targetAmount)));
   const safeGroupLateFee = Math.max(0, roundBaht(toAmount(lateFeePerWeek)));
   const safeInitialCarryover = roundBaht(toAmount(initialCarryover));
 
+  const feeMode: LateFeeMode = lateFeeOptions?.mode === "progressive" ? "progressive" : "flat";
+  const feeUnit: LateFeeUnit = lateFeeOptions?.unit === "day" ? "day" : "week";
+  const feeIncrement =
+    feeMode === "progressive" ? Math.max(0, roundBaht(toAmount(lateFeeOptions?.increment ?? 0))) : 0;
+  const effectiveNowMs = lateFeeOptions?.nowMs ?? Date.now();
+  const DAY_MS = 24 * 60 * 60 * 1000;
+
   const memberTxs = transactions.filter((t) => t.memberId === memberId);
   const totalPaidAllTime = roundBaht(memberTxs.reduce((sum, t) => sum + toAmount(t.amount), 0));
 
-  const weekSpecs = generateWeeks(groupCreatedAt, transactions);
+  const weekSpecs = generateWeeks(groupCreatedAt, transactions, effectiveNowMs);
   const weeksHistory: WeekCarryoverData[] = [];
 
   let currentCarryOver = safeInitialCarryover;
   let runningUnpaidLateFees = 0;
+  let consecutiveOverdueSteps = 0;
 
   const hasCustomLateFee =
     customLateFee !== undefined &&
@@ -350,28 +399,88 @@ export function calculateMemberCarryover(
     const endMs = spec.endDate.getTime();
 
     // Partition ALL member transactions uniquely so sum(rawPaid) === totalPaidAllTime
-    const txsInWeek = memberTxs.filter((tx) => {
-      const txMs = parseTxDateTime(tx).getTime();
-      if (isFirstWeek && isLastWeek) {
-        return true;
-      }
-      if (isFirstWeek) {
-        return txMs <= endMs;
-      }
-      if (isLastWeek) {
-        return txMs >= startMs;
-      }
-      return txMs >= startMs && txMs <= endMs;
-    });
+    const txsInWeekWithTime = memberTxs
+      .map((tx) => ({ tx, txMs: parseTxDateTime(tx).getTime() }))
+      .filter(({ txMs }) => {
+        if (isFirstWeek && isLastWeek) {
+          return true;
+        }
+        if (isFirstWeek) {
+          return txMs <= endMs;
+        }
+        if (isLastWeek) {
+          return txMs >= startMs;
+        }
+        return txMs >= startMs && txMs <= endMs;
+      });
 
-    const rawPaid = roundBaht(txsInWeek.reduce((sum, tx) => sum + toAmount(tx.amount), 0));
+    const rawPaid = roundBaht(txsInWeekWithTime.reduce((sum, item) => sum + toAmount(item.tx.amount), 0));
 
     // ค่าปรับอัตโนมัติทุกวันจันทร์ 00:00 น. (เมื่อขึ้นสัปดาห์ใหม่แล้วยังมียอดค้างยกมาจากสัปดาห์ก่อน)
     const hasOverdueFromPreviousWeek = !isFirstWeek && currentCarryOver < 0;
 
     let lateFee = 0;
+    let lateFeeDetail: string | undefined;
+
     if (hasOverdueFromPreviousWeek && effectiveLateFee > 0) {
-      lateFee = effectiveLateFee;
+      if (feeUnit === "day") {
+        // คิดค่าปรับรายวัน: วันจันทร์ 00:00 น. นับเป็นวันที่ 1 ของการเลยกำหนดในสัปดาห์นั้น
+        // และหยุดคิดค่าปรับในวันถัดๆ ไปทันทีที่ยอดโอนสะสมถึงวันนั้นครอบคลุมยอดค้าง + เป้าหมาย + ค่าปรับแล้ว
+        const maxDayIdx = isLastWeek
+          ? Math.max(0, Math.min(6, Math.floor((effectiveNowMs - startMs) / DAY_MS)))
+          : 6;
+
+        let daysCharged = 0;
+        const firstStepInWeek = consecutiveOverdueSteps + 1;
+
+        for (let dayIdx = 0; dayIdx <= maxDayIdx; dayIdx++) {
+          consecutiveOverdueSteps += 1;
+          const stepFine =
+            feeMode === "progressive"
+              ? roundBaht(effectiveLateFee + (consecutiveOverdueSteps - 1) * feeIncrement)
+              : effectiveLateFee;
+
+          lateFee = roundBaht(lateFee + stepFine);
+          daysCharged += 1;
+
+          const dayEndMs = Math.min(endMs, startMs + (dayIdx + 1) * DAY_MS - 1);
+          const paidUpToDay = roundBaht(
+            txsInWeekWithTime
+              .filter(({ txMs }) => txMs <= dayEndMs)
+              .reduce((sum, item) => sum + toAmount(item.tx.amount), 0)
+          );
+
+          if (roundBaht(paidUpToDay + currentCarryOver - lateFee) >= safeTarget) {
+            break;
+          }
+        }
+
+        if (daysCharged > 0) {
+          if (feeMode === "progressive" && feeIncrement > 0) {
+            const firstDayFine = roundBaht(effectiveLateFee + (firstStepInWeek - 1) * feeIncrement);
+            const lastDayFine = roundBaht(effectiveLateFee + (consecutiveOverdueSteps - 1) * feeIncrement);
+            lateFeeDetail =
+              daysCharged === 1
+                ? `เลยกำหนด 1 วัน (฿${firstDayFine.toLocaleString("th-TH")})`
+                : `เลยกำหนด ${daysCharged} วัน (วันละ ฿${firstDayFine.toLocaleString("th-TH")} → ฿${lastDayFine.toLocaleString("th-TH")})`;
+          } else {
+            lateFeeDetail = `เลยกำหนด ${daysCharged} วัน (วันละ ฿${effectiveLateFee.toLocaleString("th-TH")})`;
+          }
+        }
+      } else {
+        // คิดค่าปรับรายสัปดาห์ (ตัดรอบวันจันทร์ 00:00 น.)
+        consecutiveOverdueSteps += 1;
+        if (feeMode === "progressive") {
+          lateFee = roundBaht(effectiveLateFee + (consecutiveOverdueSteps - 1) * feeIncrement);
+          if (feeIncrement > 0) {
+            lateFeeDetail = `ค้างต่อเนื่องสัปดาห์ที่ ${consecutiveOverdueSteps}`;
+          }
+        } else {
+          lateFee = effectiveLateFee;
+        }
+      }
+    } else if (!hasOverdueFromPreviousWeek) {
+      consecutiveOverdueSteps = 0;
     }
 
     runningUnpaidLateFees = roundBaht(runningUnpaidLateFees + lateFee);
@@ -391,6 +500,7 @@ export function calculateMemberCarryover(
       deficit = 0;
       runningUnpaidLateFees = 0;
       lateFeeAccumulated = 0;
+      consecutiveOverdueSteps = 0;
     } else {
       isPaidFully = false;
       carriedOut = roundBaht(available - safeTarget);
@@ -406,6 +516,7 @@ export function calculateMemberCarryover(
       rawPaid,
       carriedIn: currentCarryOver,
       lateFee,
+      lateFeeDetail,
       lateFeeAccumulated,
       available,
       target: safeTarget,

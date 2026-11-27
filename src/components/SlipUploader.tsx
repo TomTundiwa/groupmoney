@@ -122,17 +122,27 @@ export default function SlipUploader({
       setLoadingStep("กำลังอัปโหลดและเตรียมไฟล์สลิป...");
       const [base64, compressed] = await Promise.all([
         convertToBase64(file),
-        compressImage(file),
+        compressImage(file, 900, 0.75),
       ]);
       setSlipImageBase64(compressed || base64);
 
-      setLoadingStep("กำลังตรวจสอบสลิปด้วยระบบ SlipOK / Gemini AI...");
+      let uploadBase64 = base64;
+      let uploadMimeType = mimeType;
+      if (file.type.startsWith("image/") && base64.length > 3_500_000) {
+        const ocrCompressed = await compressImage(file, 1600, 0.85);
+        if (ocrCompressed) {
+          uploadBase64 = ocrCompressed;
+          uploadMimeType = "image/jpeg";
+        }
+      }
+
+      setLoadingStep("กำลังอ่านและวิเคราะห์สลิปบนเซิร์ฟเวอร์หลัก...");
       const { ok, data: resJson, error: fetchErr } = await safeFetchJson<any>("/api/parse-slip", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          imageBase64: base64,
-          mimeType: mimeType,
+          imageBase64: uploadBase64,
+          mimeType: uploadMimeType,
         }),
       });
 
@@ -193,7 +203,7 @@ export default function SlipUploader({
     }
   };
 
-  const compressImage = (file: File): Promise<string> => {
+  const compressImage = (file: File, maxDim = 900, quality = 0.75): Promise<string> => {
     return new Promise((resolve) => {
       if (!file.type.startsWith("image/")) {
         const reader = new FileReader();
@@ -208,7 +218,6 @@ export default function SlipUploader({
         URL.revokeObjectURL(objectUrl);
         let width = img.width;
         let height = img.height;
-        const maxDim = 900;
         if (width > maxDim || height > maxDim) {
           if (width > height) {
             height = Math.round((height * maxDim) / width);
@@ -224,7 +233,7 @@ export default function SlipUploader({
         const ctx = canvas.getContext("2d");
         if (ctx) {
           ctx.drawImage(img, 0, 0, width, height);
-          resolve(canvas.toDataURL("image/jpeg", 0.75));
+          resolve(canvas.toDataURL("image/jpeg", quality));
         } else {
           const reader = new FileReader();
           reader.onload = () => resolve(reader.result as string);
@@ -377,7 +386,7 @@ export default function SlipUploader({
           >
             <Loader2 className="w-10 h-10 text-emerald-400 animate-spin mb-4" />
             <p className="text-sm text-slate-200 font-medium font-sans animate-pulse">{loadingStep}</p>
-            <p className="text-xs text-slate-500 font-sans mt-1">ระบบวิเคราะห์: SlipOK (สำรอง Gemini AI)</p>
+            <p className="text-xs text-slate-500 font-sans mt-1">ระบบวิเคราะห์: เซิร์ฟเวอร์หลัก (AI สแกนสลิปอัตโนมัติ)</p>
           </motion.div>
         )}
 
@@ -563,7 +572,7 @@ export default function SlipUploader({
             <div className="flex justify-between items-center pb-3 border-b border-slate-800 mb-4">
               <span className="text-xs font-mono font-bold text-emerald-400 bg-emerald-500/10 px-2.5 py-1 rounded-full border border-emerald-500/20 flex items-center gap-1.5">
                 <span className="inline-block w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" />
-                สแกนสำเร็จด้วย {parsedResult.method || "Gemini AI"}
+                สแกนสำเร็จด้วย {parsedResult.method || "เซิร์ฟเวอร์หลัก (Gemini AI)"}
               </span>
               <button
                 type="button"

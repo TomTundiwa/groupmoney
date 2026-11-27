@@ -2,7 +2,7 @@
  * Safe API request helper that guarantees no JSON parsing crashes on HTML responses.
  * Prevents "Unexpected token 'T', 'The page c'... is not valid JSON" errors.
  */
-import { calculateMemberCarryover, roundBaht, toAmount } from "./carryover";
+import { calculateMemberCarryover, getGroupLateFeeOptions, roundBaht, toAmount } from "./carryover";
 import { Group, Member, Transaction } from "../types";
 
 export interface SafeApiResponse<T = any> {
@@ -12,32 +12,85 @@ export interface SafeApiResponse<T = any> {
   error?: string;
 }
 
+function canRetryTransient(_url: string, options?: RequestInit): boolean {
+  const method = (options?.method || "GET").toUpperCase();
+  return method === "GET";
+}
+
 export async function safeFetchJson<T = any>(
   url: string,
   options?: RequestInit
 ): Promise<SafeApiResponse<T>> {
-  try {
-    const res = await fetch(url, options);
-    const contentType = res.headers.get("content-type") || "";
+  const maxAttempts = canRetryTransient(url, options) ? 3 : 1;
 
-    // Check if response is JSON
-    if (!contentType.toLowerCase().includes("application/json")) {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const res = await fetch(url, options);
+      const contentType = (res.headers.get("content-type") || "").toLowerCase();
+
       let rawText = "";
       try {
         rawText = await res.text();
-      } catch (e) {
-        // ignore
+      } catch {
+        rawText = "";
       }
 
-      let errorMsg = `เซิร์ฟเวอร์ตอบกลับไม่ถูกต้อง (${res.status})`;
+      const trimmed = rawText.trim();
+      const looksLikeJson =
+        contentType.includes("application/json") ||
+        trimmed.startsWith("{") ||
+        trimmed.startsWith("[");
+
+      if (looksLikeJson && trimmed) {
+        try {
+          const json = JSON.parse(trimmed);
+          if (!res.ok) {
+            return {
+              ok: false,
+              status: res.status,
+              data: json,
+              error: json.error || json.message || `เกิดข้อผิดพลาดจากเซิร์ฟเวอร์ (HTTP ${res.status})`,
+            };
+          }
+          return {
+            ok: true,
+            status: res.status,
+            data: json,
+          };
+        } catch {
+          // Fall through to non-JSON error handling if malformed JSON
+        }
+      }
+
+      const isTransientGateway =
+        res.status === 502 ||
+        res.status === 503 ||
+        res.status === 504 ||
+        (res.status === 200 && trimmed.startsWith("<"));
+
+      if (isTransientGateway && attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 850));
+        continue;
+      }
+
+      let errorMsg = `ไม่สามารถประมวลผลคำขอได้ (HTTP ${res.status})`;
       if (res.status === 404) {
-        errorMsg = "ไม่พบ API Endpoint ฝั่งเซิร์ฟเวอร์ (HTTP 404) ระบบหลังบ้านอาจกำลังบูตหรือยังไม่พร้อมทำงาน";
+        errorMsg = "ไม่พบ API Endpoint ฝั่งเซิร์ฟเวอร์ (HTTP 404) กรุณารีเฟรชหน้าเว็บแล้วลองใหม่";
+      } else if (res.status === 413) {
+        errorMsg = "ไฟล์หรือข้อมูลที่ส่งมีขนาดใหญ่เกินไป กรุณาลดขนาดภาพแล้วลองใหม่อีกครั้ง";
       } else if (res.status === 502 || res.status === 503) {
-        errorMsg = `เซิร์ฟเวอร์หลังบ้านกำลังเริ่มระบบ (HTTP ${res.status}) กรุณาลองใหม่อีกครั้งใน 1-2 นาที`;
-      } else if (rawText && rawText.length < 150 && !rawText.includes("<")) {
-        errorMsg = `เซิร์ฟเวอร์: ${rawText.trim()}`;
-      } else if (rawText.toLowerCase().includes("the page cannot be found") || rawText.toLowerCase().includes("the page could not")) {
-        errorMsg = "ระบบหลังบ้าน (Custom Server) ยังไม่เริ่มทำงาน หรือยังไม่มีการเปิดเซิร์ฟเวอร์ Node.js สำหรับ Discord Bot";
+        errorMsg = "เซิร์ฟเวอร์กำลังเริ่มระบบหรือรีสตาร์ทชั่วคราว กรุณารอสักครู่แล้วลองใหม่อีกครั้ง";
+      } else if (res.status === 504) {
+        errorMsg = "เซิร์ฟเวอร์ใช้เวลาตอบกลับนานเกินกำหนด (Timeout) กรุณาลองใหม่อีกครั้ง";
+      } else if (res.status === 200 && trimmed.startsWith("<")) {
+        errorMsg = "หน้าเว็บกำลังโหลดเซสชันใหม่ กรุณารีเฟรชหน้าเว็บแล้วลองใหม่อีกครั้ง";
+      } else if (trimmed && trimmed.length < 150 && !trimmed.includes("<")) {
+        errorMsg = `เซิร์ฟเวอร์: ${trimmed}`;
+      } else if (
+        trimmed.toLowerCase().includes("the page cannot be found") ||
+        trimmed.toLowerCase().includes("the page could not")
+      ) {
+        errorMsg = "ระบบหลังบ้านกำลังเตรียมพร้อมทำงาน กรุณารีเฟรชหน้าเว็บแล้วลองใหม่อีกครั้ง";
       }
 
       return {
@@ -45,33 +98,27 @@ export async function safeFetchJson<T = any>(
         status: res.status,
         error: errorMsg,
       };
-    }
-
-    const json = await res.json();
-    if (!res.ok) {
+    } catch (err: any) {
+      if (attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 850));
+        continue;
+      }
+      console.error(`[safeFetchJson] Error fetching ${url}:`, err);
       return {
         ok: false,
-        status: res.status,
-        data: json,
-        error: json.error || json.message || `เกิดข้อผิดพลาดจากเซิร์ฟเวอร์ (HTTP ${res.status})`,
+        status: 0,
+        error: err.message?.includes("Failed to fetch")
+          ? "ไม่สามารถเชื่อมต่อไปยังเซิร์ฟเวอร์ได้ โปรดตรวจสอบการเชื่อมต่ออินเทอร์เน็ตหรือรีเฟรชหน้าเว็บ"
+          : `เกิดข้อผิดพลาดในการเชื่อมต่อ: ${err.message || "Network error"}`,
       };
     }
-
-    return {
-      ok: true,
-      status: res.status,
-      data: json,
-    };
-  } catch (err: any) {
-    console.error(`[safeFetchJson] Error fetching ${url}:`, err);
-    return {
-      ok: false,
-      status: 0,
-      error: err.message?.includes("Failed to fetch")
-        ? "ไม่สามารถเชื่อมต่อไปยังเซิร์ฟเวอร์ได้ โปรดตรวจสอบการเชื่อมต่ออินเทอร์เน็ตหรือสถานะเซิร์ฟเวอร์"
-        : `เกิดข้อผิดพลาดในการเชื่อมต่อ: ${err.message || "Network error"}`,
-    };
   }
+
+  return {
+    ok: false,
+    status: 0,
+    error: "ไม่สามารถเชื่อมต่อไปยังเซิร์ฟเวอร์ได้ กรุณาลองใหม่อีกครั้ง",
+  };
 }
 
 /**
@@ -205,7 +252,8 @@ export function createClientOverdueEmbed(
       group.createdAt,
       lateFeePerWeek,
       member.initialCarryover || 0,
-      member.customLateFee
+      member.customLateFee,
+      getGroupLateFeeOptions(group)
     );
 
     const weeksCount = calc.weeksHistory.length;
