@@ -1,6 +1,15 @@
 export type LateFeeMode = "flat" | "progressive";
 export type LateFeeUnit = "week" | "day";
 
+export interface GroupRuleSnapshot {
+  effectiveFrom: string; // ISO string: when this rule began taking effect
+  targetAmountPerMember: number;
+  lateFeePerWeek: number;
+  lateFeeMode: LateFeeMode;
+  lateFeeIncrement: number;
+  lateFeeUnit: LateFeeUnit;
+}
+
 export interface Group {
   id: string;
   name: string;
@@ -9,6 +18,8 @@ export interface Group {
   lateFeeMode?: LateFeeMode; // รูปแบบค่าปรับ: flat = คงที่, progressive = บวกเพิ่มเมื่อยังไม่จ่าย
   lateFeeIncrement?: number; // จำนวนเงินที่บวกเพิ่มจากค่าปรับเดิมในรอบถัดไป (บาท)
   lateFeeUnit?: LateFeeUnit; // หน่วยรอบคิดค่าปรับ: week = รายสัปดาห์, day = รายวัน
+  lateFeeEffectiveFrom?: string; // วันที่เริ่มใช้กฎค่าปรับใหม่ (ISO) เพื่อไม่ให้ย้อนหลังไปคูณสัปดาห์เก่า
+  ruleHistory?: GroupRuleSnapshot[]; // ประวัติกฎเป้าหมาย/ค่าปรับตามช่วงเวลา เพื่อไม่ให้แก้ไขย้อนหลัง
   lateFeeNote?: string; // เงื่อนไข/คำอธิบายค่าปรับจ่ายช้า
   description?: string;
   passcode?: string; // Optional passcode to join and see the group
@@ -86,5 +97,8 @@ export interface ParsedSlipResult {
   bank: string;
   isSuccess: boolean;
   method?: string;
+  ref?: string;
+  qrPayload?: string;
+  confidence?: number;
 }
 

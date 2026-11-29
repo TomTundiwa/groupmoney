@@ -1,4 +1,4 @@
-import { Group, LateFeeMode, LateFeeUnit, Transaction } from "../types";
+import { Group, GroupRuleSnapshot, LateFeeMode, LateFeeUnit, Transaction } from "../types";
 
 export const BANGKOK_OFFSET_MS = 7 * 60 * 60 * 1000;
 
@@ -6,16 +6,119 @@ export interface LateFeeOptions {
   mode?: LateFeeMode;
   increment?: number;
   unit?: LateFeeUnit;
+  effectiveFrom?: string;
+  ruleHistory?: GroupRuleSnapshot[];
   nowMs?: number;
 }
 
 export function getGroupLateFeeOptions(
-  group?: Pick<Group, "lateFeeMode" | "lateFeeIncrement" | "lateFeeUnit"> | null
+  group?: Pick<Group, "lateFeeMode" | "lateFeeIncrement" | "lateFeeUnit" | "lateFeeEffectiveFrom" | "ruleHistory"> | null
 ): LateFeeOptions {
   return {
     mode: group?.lateFeeMode === "progressive" ? "progressive" : "flat",
     increment: Math.max(0, roundBaht(toAmount(group?.lateFeeIncrement ?? 0))),
     unit: group?.lateFeeUnit === "day" ? "day" : "week",
+    effectiveFrom: group?.lateFeeEffectiveFrom,
+    ruleHistory: Array.isArray(group?.ruleHistory) ? group.ruleHistory : undefined,
+  };
+}
+
+export function buildUpdatedRuleHistory(
+  existingGroup:
+    | Pick<
+        Group,
+        | "createdAt"
+        | "targetAmountPerMember"
+        | "lateFeePerWeek"
+        | "lateFeeMode"
+        | "lateFeeIncrement"
+        | "lateFeeUnit"
+        | "ruleHistory"
+      >
+    | undefined,
+  nextRuleInput: {
+    targetAmountPerMember: number;
+    lateFeePerWeek: number;
+    lateFeeMode: LateFeeMode;
+    lateFeeIncrement: number;
+    lateFeeUnit: LateFeeUnit;
+  },
+  nowIso: string = new Date().toISOString()
+): { ruleHistory: GroupRuleSnapshot[]; financialRuleChanged: boolean } {
+  const nextRule = {
+    targetAmountPerMember: Math.max(0, roundBaht(toAmount(nextRuleInput.targetAmountPerMember))),
+    lateFeePerWeek: Math.max(0, roundBaht(toAmount(nextRuleInput.lateFeePerWeek))),
+    lateFeeMode: (nextRuleInput.lateFeeMode === "progressive" ? "progressive" : "flat") as LateFeeMode,
+    lateFeeIncrement:
+      nextRuleInput.lateFeeMode === "progressive"
+        ? Math.max(0, roundBaht(toAmount(nextRuleInput.lateFeeIncrement)))
+        : 0,
+    lateFeeUnit: (nextRuleInput.lateFeeUnit === "day" ? "day" : "week") as LateFeeUnit,
+  };
+
+  if (!existingGroup) {
+    return {
+      ruleHistory: [{ effectiveFrom: nowIso, ...nextRule }],
+      financialRuleChanged: true,
+    };
+  }
+
+  const prevRule = {
+    targetAmountPerMember: Math.max(0, roundBaht(toAmount(existingGroup.targetAmountPerMember))),
+    lateFeePerWeek: Math.max(0, roundBaht(toAmount(existingGroup.lateFeePerWeek ?? 0))),
+    lateFeeMode: (existingGroup.lateFeeMode === "progressive" ? "progressive" : "flat") as LateFeeMode,
+    lateFeeIncrement:
+      existingGroup.lateFeeMode === "progressive"
+        ? Math.max(0, roundBaht(toAmount(existingGroup.lateFeeIncrement ?? 0)))
+        : 0,
+    lateFeeUnit: (existingGroup.lateFeeUnit === "day" ? "day" : "week") as LateFeeUnit,
+  };
+
+  const financialRuleChanged =
+    prevRule.targetAmountPerMember !== nextRule.targetAmountPerMember ||
+    prevRule.lateFeePerWeek !== nextRule.lateFeePerWeek ||
+    prevRule.lateFeeMode !== nextRule.lateFeeMode ||
+    prevRule.lateFeeIncrement !== nextRule.lateFeeIncrement ||
+    prevRule.lateFeeUnit !== nextRule.lateFeeUnit;
+
+  const existingHistory = Array.isArray(existingGroup.ruleHistory) ? existingGroup.ruleHistory : [];
+
+  if (!financialRuleChanged) {
+    return {
+      ruleHistory: existingHistory,
+      financialRuleChanged: false,
+    };
+  }
+
+  const createdMondayMs = getMondayOfDate(new Date(existingGroup.createdAt || nowIso)).getTime();
+  const nowMondayMs = getMondayOfDate(new Date(nowIso)).getTime();
+
+  // If the group is still in its first week and has no multi-week history yet, update the initial rule cleanly
+  if (createdMondayMs === nowMondayMs && existingHistory.length <= 1) {
+    return {
+      ruleHistory: [{ effectiveFrom: existingGroup.createdAt || nowIso, ...nextRule }],
+      financialRuleChanged: true,
+    };
+  }
+
+  const history: GroupRuleSnapshot[] =
+    existingHistory.length > 0
+      ? existingHistory.map((item) => ({ ...item }))
+      : [{ effectiveFrom: existingGroup.createdAt || nowIso, ...prevRule }];
+
+  const lastEntry = history[history.length - 1];
+  const lastEntryMondayMs = getMondayOfDate(new Date(lastEntry.effectiveFrom)).getTime();
+
+  if (history.length > 1 && lastEntryMondayMs === nowMondayMs) {
+    // Replace intermediate change made within the same current week
+    history[history.length - 1] = { effectiveFrom: nowIso, ...nextRule };
+  } else {
+    history.push({ effectiveFrom: nowIso, ...nextRule });
+  }
+
+  return {
+    ruleHistory: history,
+    financialRuleChanged: true,
   };
 }
 
@@ -371,6 +474,41 @@ export function calculateMemberCarryover(
   const effectiveNowMs = lateFeeOptions?.nowMs ?? Date.now();
   const DAY_MS = 24 * 60 * 60 * 1000;
 
+  let effectiveFromWeekStartMs: number | null = null;
+  let effectiveFromDayStartMs: number | null = null;
+  if (lateFeeOptions?.effectiveFrom) {
+    const parsedEff = new Date(lateFeeOptions.effectiveFrom);
+    if (!isNaN(parsedEff.getTime())) {
+      effectiveFromWeekStartMs = getMondayOfDate(parsedEff).getTime();
+      const effParts = getBangkokDateParts(parsedEff);
+      effectiveFromDayStartMs = fromBangkokComponents(effParts.year, effParts.month, effParts.day, 0, 0, 0, 0).getTime();
+    }
+  }
+
+  // Parse ruleHistory snapshots sorted chronologically (oldest -> newest)
+  const parsedRuleSnapshots = Array.isArray(lateFeeOptions?.ruleHistory)
+    ? lateFeeOptions.ruleHistory
+        .map((snap) => {
+          const parsedDate = new Date(snap.effectiveFrom);
+          if (isNaN(parsedDate.getTime())) return null;
+          const parts = getBangkokDateParts(parsedDate);
+          return {
+            weekStartMs: getMondayOfDate(parsedDate).getTime(),
+            dayStartMs: fromBangkokComponents(parts.year, parts.month, parts.day, 0, 0, 0, 0).getTime(),
+            targetAmountPerMember: Math.max(0, roundBaht(toAmount(snap.targetAmountPerMember))),
+            lateFeePerWeek: Math.max(0, roundBaht(toAmount(snap.lateFeePerWeek))),
+            lateFeeMode: (snap.lateFeeMode === "progressive" ? "progressive" : "flat") as LateFeeMode,
+            lateFeeIncrement:
+              snap.lateFeeMode === "progressive"
+                ? Math.max(0, roundBaht(toAmount(snap.lateFeeIncrement ?? 0)))
+                : 0,
+            lateFeeUnit: (snap.lateFeeUnit === "day" ? "day" : "week") as LateFeeUnit,
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => x !== null)
+        .sort((a, b) => a.weekStartMs - b.weekStartMs || a.dayStartMs - b.dayStartMs)
+    : [];
+
   const memberTxs = transactions.filter((t) => t.memberId === memberId);
   const totalPaidAllTime = roundBaht(memberTxs.reduce((sum, t) => sum + toAmount(t.amount), 0));
 
@@ -387,9 +525,9 @@ export function calculateMemberCarryover(
     String(customLateFee).trim() !== "" &&
     Number.isFinite(toAmount(customLateFee));
 
-  const effectiveLateFee = hasCustomLateFee
+  const effectiveCustomLateFee = hasCustomLateFee
     ? Math.max(0, roundBaht(toAmount(customLateFee)))
-    : safeGroupLateFee;
+    : null;
 
   weekSpecs.forEach((spec, weekIdx) => {
     const isFirstWeek = weekIdx === 0;
@@ -397,6 +535,31 @@ export function calculateMemberCarryover(
 
     const startMs = spec.startDate.getTime();
     const endMs = spec.endDate.getTime();
+
+    // Determine the active financial rule for this specific week
+    let weekTarget = safeTarget;
+    let weekFeeMode = feeMode;
+    let weekFeeUnit = feeUnit;
+    let weekFeeIncrement = feeIncrement;
+    let weekBaseLateFee = effectiveCustomLateFee !== null ? effectiveCustomLateFee : safeGroupLateFee;
+    let snapshotForWeek: (typeof parsedRuleSnapshots)[number] | null = null;
+
+    if (parsedRuleSnapshots.length > 0) {
+      for (const snap of parsedRuleSnapshots) {
+        if (snap.weekStartMs <= startMs) {
+          snapshotForWeek = snap;
+        }
+      }
+      if (!snapshotForWeek) {
+        snapshotForWeek = parsedRuleSnapshots[0];
+      }
+      weekTarget = snapshotForWeek.targetAmountPerMember;
+      weekFeeMode = snapshotForWeek.lateFeeMode;
+      weekFeeUnit = snapshotForWeek.lateFeeUnit;
+      weekFeeIncrement = snapshotForWeek.lateFeeIncrement;
+      weekBaseLateFee =
+        effectiveCustomLateFee !== null ? effectiveCustomLateFee : snapshotForWeek.lateFeePerWeek;
+    }
 
     // Partition ALL member transactions uniquely so sum(rawPaid) === totalPaidAllTime
     const txsInWeekWithTime = memberTxs
@@ -422,23 +585,48 @@ export function calculateMemberCarryover(
     let lateFee = 0;
     let lateFeeDetail: string | undefined;
 
-    if (hasOverdueFromPreviousWeek && effectiveLateFee > 0) {
-      if (feeUnit === "day") {
-        // คิดค่าปรับรายวัน: วันจันทร์ 00:00 น. นับเป็นวันที่ 1 ของการเลยกำหนดในสัปดาห์นั้น
+    if (hasOverdueFromPreviousWeek && weekBaseLateFee > 0) {
+      // Fallback guard when lateFeeEffectiveFrom exists without ruleHistory
+      const isBeforeEffectiveRule =
+        !snapshotForWeek &&
+        effectiveFromWeekStartMs !== null &&
+        startMs < effectiveFromWeekStartMs;
+
+      if (isBeforeEffectiveRule) {
+        // สัปดาห์ที่ผ่านมาก่อนเปลี่ยนกฎค่าปรับ ใช้ค่าปรับรายสัปดาห์ปกติ เพื่อไม่ให้ย้อนหลังไปคูณยอดเดิม
+        lateFee = weekBaseLateFee;
+      } else if (weekFeeUnit === "day") {
+        // คิดค่าปรับรายวัน: วันจันทร์ 00:00 น. (หรือวันที่เริ่มใช้กฎใหม่ในสัปดาห์แรกที่เปลี่ยน) นับเป็นวันที่ 1 ของการเลยกำหนดในสัปดาห์นั้น
         // และหยุดคิดค่าปรับในวันถัดๆ ไปทันทีที่ยอดโอนสะสมถึงวันนั้นครอบคลุมยอดค้าง + เป้าหมาย + ค่าปรับแล้ว
+        const transitionDayStartMs =
+          snapshotForWeek && snapshotForWeek.weekStartMs === startMs && parsedRuleSnapshots.length > 1
+            ? snapshotForWeek.dayStartMs
+            : !snapshotForWeek && effectiveFromWeekStartMs !== null && effectiveFromDayStartMs !== null && startMs === effectiveFromWeekStartMs
+            ? effectiveFromDayStartMs
+            : null;
+
+        const startDayIdx =
+          transitionDayStartMs !== null
+            ? Math.max(0, Math.min(6, Math.floor((transitionDayStartMs - startMs) / DAY_MS)))
+            : 0;
         const maxDayIdx = isLastWeek
-          ? Math.max(0, Math.min(6, Math.floor((effectiveNowMs - startMs) / DAY_MS)))
+          ? Math.max(startDayIdx, Math.min(6, Math.floor((effectiveNowMs - startMs) / DAY_MS)))
           : 6;
 
         let daysCharged = 0;
+        if (weekFeeMode !== "progressive") {
+          consecutiveOverdueSteps = 0;
+        }
         const firstStepInWeek = consecutiveOverdueSteps + 1;
 
-        for (let dayIdx = 0; dayIdx <= maxDayIdx; dayIdx++) {
-          consecutiveOverdueSteps += 1;
+        for (let dayIdx = startDayIdx; dayIdx <= maxDayIdx; dayIdx++) {
+          if (weekFeeMode === "progressive") {
+            consecutiveOverdueSteps += 1;
+          }
           const stepFine =
-            feeMode === "progressive"
-              ? roundBaht(effectiveLateFee + (consecutiveOverdueSteps - 1) * feeIncrement)
-              : effectiveLateFee;
+            weekFeeMode === "progressive"
+              ? roundBaht(weekBaseLateFee + (consecutiveOverdueSteps - 1) * weekFeeIncrement)
+              : weekBaseLateFee;
 
           lateFee = roundBaht(lateFee + stepFine);
           daysCharged += 1;
@@ -450,33 +638,34 @@ export function calculateMemberCarryover(
               .reduce((sum, item) => sum + toAmount(item.tx.amount), 0)
           );
 
-          if (roundBaht(paidUpToDay + currentCarryOver - lateFee) >= safeTarget) {
+          if (roundBaht(paidUpToDay + currentCarryOver - lateFee) >= weekTarget) {
             break;
           }
         }
 
         if (daysCharged > 0) {
-          if (feeMode === "progressive" && feeIncrement > 0) {
-            const firstDayFine = roundBaht(effectiveLateFee + (firstStepInWeek - 1) * feeIncrement);
-            const lastDayFine = roundBaht(effectiveLateFee + (consecutiveOverdueSteps - 1) * feeIncrement);
+          if (weekFeeMode === "progressive" && weekFeeIncrement > 0) {
+            const firstDayFine = roundBaht(weekBaseLateFee + (firstStepInWeek - 1) * weekFeeIncrement);
+            const lastDayFine = roundBaht(weekBaseLateFee + (consecutiveOverdueSteps - 1) * weekFeeIncrement);
             lateFeeDetail =
               daysCharged === 1
                 ? `เลยกำหนด 1 วัน (฿${firstDayFine.toLocaleString("th-TH")})`
                 : `เลยกำหนด ${daysCharged} วัน (วันละ ฿${firstDayFine.toLocaleString("th-TH")} → ฿${lastDayFine.toLocaleString("th-TH")})`;
           } else {
-            lateFeeDetail = `เลยกำหนด ${daysCharged} วัน (วันละ ฿${effectiveLateFee.toLocaleString("th-TH")})`;
+            lateFeeDetail = `เลยกำหนด ${daysCharged} วัน (วันละ ฿${weekBaseLateFee.toLocaleString("th-TH")})`;
           }
         }
       } else {
         // คิดค่าปรับรายสัปดาห์ (ตัดรอบวันจันทร์ 00:00 น.)
-        consecutiveOverdueSteps += 1;
-        if (feeMode === "progressive") {
-          lateFee = roundBaht(effectiveLateFee + (consecutiveOverdueSteps - 1) * feeIncrement);
-          if (feeIncrement > 0) {
+        if (weekFeeMode === "progressive") {
+          consecutiveOverdueSteps += 1;
+          lateFee = roundBaht(weekBaseLateFee + (consecutiveOverdueSteps - 1) * weekFeeIncrement);
+          if (weekFeeIncrement > 0) {
             lateFeeDetail = `ค้างต่อเนื่องสัปดาห์ที่ ${consecutiveOverdueSteps}`;
           }
         } else {
-          lateFee = effectiveLateFee;
+          consecutiveOverdueSteps = 0;
+          lateFee = weekBaseLateFee;
         }
       }
     } else if (!hasOverdueFromPreviousWeek) {
@@ -493,18 +682,18 @@ export function calculateMemberCarryover(
     let carriedOut = 0;
     let lateFeeAccumulated = 0;
 
-    if (available >= safeTarget) {
+    if (available >= weekTarget) {
       isPaidFully = true;
       // หากจ่ายครบถ้วน (ครอบคลุมทั้งเป้าหมาย ยอดค้าง และค่าปรับ) ยอดส่วนเกินจะถูกทบเป็นยอดบวก (+)
-      carriedOut = roundBaht(available - safeTarget);
+      carriedOut = roundBaht(available - weekTarget);
       deficit = 0;
       runningUnpaidLateFees = 0;
       lateFeeAccumulated = 0;
       consecutiveOverdueSteps = 0;
     } else {
       isPaidFully = false;
-      carriedOut = roundBaht(available - safeTarget);
-      deficit = roundBaht(safeTarget - available);
+      carriedOut = roundBaht(available - weekTarget);
+      deficit = roundBaht(weekTarget - available);
       lateFeeAccumulated = roundBaht(Math.min(deficit, runningUnpaidLateFees));
     }
 
@@ -519,7 +708,7 @@ export function calculateMemberCarryover(
       lateFeeDetail,
       lateFeeAccumulated,
       available,
-      target: safeTarget,
+      target: weekTarget,
       isPaidFully,
       deficit,
       carriedOut,

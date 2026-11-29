@@ -13,6 +13,7 @@ interface MemberManagerProps {
   lateFeeMode?: LateFeeMode;
   lateFeeIncrement?: number;
   lateFeeUnit?: LateFeeUnit;
+  lateFeeEffectiveFrom?: string;
   lateFeeNote?: string;
   groupCreatedAt: string;
   onAddMember: (name: string, nickname: string) => void;
@@ -30,6 +31,7 @@ interface MemberManagerProps {
   onUpdateMemberCustomLateFee?: (memberId: string, customLateFee: number | undefined) => Promise<void> | void;
   onUpdateLateFee?: (lateFeePerWeek: number, lateFeeNote: string) => void;
   onOpenGroupSettings?: () => void;
+  onRequestEditGroupTotal?: () => void;
   onBroadcastOverdueToDiscord?: () => void;
   hasOverdueWebhook?: boolean;
   isLeader?: boolean;
@@ -47,6 +49,7 @@ export default function MemberManager({
   lateFeeMode = "flat",
   lateFeeIncrement = 0,
   lateFeeUnit = "week",
+  lateFeeEffectiveFrom,
   lateFeeNote = "",
   groupCreatedAt,
   onAddMember,
@@ -55,6 +58,7 @@ export default function MemberManager({
   onUpdateMemberCustomLateFee,
   onUpdateLateFee,
   onOpenGroupSettings,
+  onRequestEditGroupTotal,
   onBroadcastOverdueToDiscord,
   hasOverdueWebhook = false,
   isLeader = false,
@@ -99,8 +103,8 @@ export default function MemberManager({
     setEditingId(m.id);
     setEditName(m.name);
     setEditNickname(m.nickname);
-    setEditTotalPaid(m.totalPaid || 0);
-    setEditInitialCarryover(m.initialCarryover || 0);
+    setEditTotalPaid(m.totalPaid ?? 0);
+    setEditInitialCarryover(m.initialCarryover ?? 0);
     setEditCustomLateFee(m.customLateFee !== undefined && m.customLateFee !== null ? m.customLateFee : "");
     setEditDiscordUserId(m.discordUserId || "");
     setEditDiscordUsername(m.discordUsername || "");
@@ -120,16 +124,19 @@ export default function MemberManager({
   const handleSaveEdit = (id: string) => {
     if (!editNickname.trim()) return;
     if (onEditMember) {
-      const parsedAmount = typeof editTotalPaid === "string" ? parseFloat(editTotalPaid) : editTotalPaid;
-      const parsedCarryover = typeof editInitialCarryover === "string" ? parseFloat(editInitialCarryover) : editInitialCarryover;
-      const parsedLateFee = editCustomLateFee === "" ? undefined : (typeof editCustomLateFee === "string" ? parseFloat(editCustomLateFee) : editCustomLateFee);
+      const parsedAmount =
+        editTotalPaid === "" ? NaN : typeof editTotalPaid === "string" ? parseFloat(editTotalPaid) : editTotalPaid;
+      const parsedCarryover =
+        editInitialCarryover === "" ? NaN : typeof editInitialCarryover === "string" ? parseFloat(editInitialCarryover) : editInitialCarryover;
+      const parsedLateFee =
+        editCustomLateFee === "" ? undefined : typeof editCustomLateFee === "string" ? parseFloat(editCustomLateFee) : editCustomLateFee;
       onEditMember(
         id,
         editName.trim() || editNickname.trim(),
         editNickname.trim(),
-        isNaN(parsedAmount) ? 0 : parsedAmount,
-        isNaN(parsedCarryover) ? 0 : parsedCarryover,
-        parsedLateFee !== undefined && !isNaN(parsedLateFee) ? parsedLateFee : undefined,
+        Number.isFinite(parsedAmount) ? roundBaht(parsedAmount) : undefined,
+        Number.isFinite(parsedCarryover) ? roundBaht(parsedCarryover) : undefined,
+        parsedLateFee !== undefined && Number.isFinite(parsedLateFee) ? Math.max(0, roundBaht(parsedLateFee)) : undefined,
         editDiscordUserId,
         editDiscordUsername
       );
@@ -151,6 +158,7 @@ export default function MemberManager({
     mode: lateFeeMode,
     increment: lateFeeIncrement,
     unit: lateFeeUnit,
+    effectiveFrom: lateFeeEffectiveFrom,
   };
 
   // Compute payment statistics for each member with weekly rollover/carryover
@@ -450,12 +458,22 @@ export default function MemberManager({
               className="hidden sm:flex items-center gap-2 text-[10px] font-mono text-slate-400 bg-slate-900/60 px-3 py-1.5 rounded-xl border border-slate-800"
               title={
                 unlinkedPaid !== 0
-                  ? `ยอดสมาชิก ฿${totalAllMembersPaid.toLocaleString("th-TH", { minimumFractionDigits: 2 })} + ปรับยอดกองกลาง/ไม่ระบุชื่อ ฿${unlinkedPaid.toLocaleString("th-TH", { minimumFractionDigits: 2 })}`
-                  : "ยอดโอนสะสมรวมทั้งหมดของกลุ่ม"
+                  ? `ยอดสมาชิก ฿${totalAllMembersPaid.toLocaleString("th-TH", { minimumFractionDigits: 2 })} + ปรับยอดเงินตอนนี้/ไม่ระบุชื่อ ฿${unlinkedPaid.toLocaleString("th-TH", { minimumFractionDigits: 2 })}`
+                  : "ยอดเงินตอนนี้ของกลุ่ม"
               }
             >
-              <span>ยอดสะสม:</span>
+              <span>ยอดเงินตอนนี้:</span>
               <span className="text-emerald-400 font-bold">฿{totalGroupPaid.toLocaleString("th-TH", { minimumFractionDigits: 2 })}</span>
+              {isLeader && onRequestEditGroupTotal && (
+                <button
+                  type="button"
+                  onClick={onRequestEditGroupTotal}
+                  className="p-1 text-slate-400 hover:text-emerald-300 hover:bg-emerald-500/15 rounded-md transition cursor-pointer"
+                  title="แก้ไขยอดเงินตอนนี้"
+                >
+                  <Edit2 className="w-3 h-3" />
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -1524,8 +1542,8 @@ export default function MemberManager({
                             )}
 
                             <div className="text-right">
-                              <p className="font-bold font-mono text-emerald-400 text-xs">
-                                +฿{tx.amount.toLocaleString("th-TH")}
+                              <p className={`font-bold font-mono text-xs ${tx.amount < 0 ? "text-rose-400" : "text-emerald-400"}`}>
+                                {tx.amount < 0 ? "-" : "+"}฿{Math.abs(tx.amount).toLocaleString("th-TH")}
                               </p>
                               {tx.isAiParsed ? (
                                 <span className="text-[8px] font-semibold text-emerald-400 bg-emerald-500/10 border border-emerald-500/15 px-1 py-0.2 rounded font-sans">

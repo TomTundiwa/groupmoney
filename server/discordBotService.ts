@@ -31,8 +31,11 @@ export function buildCheckEmbed(
   transactions: Transaction[],
   period: "current" | "previous" = "current"
 ): DiscordEmbed {
-  const targetPerMember = Number(group.targetAmountPerMember) || 200;
-  const lateFeePerWeek = Number(group.lateFeePerWeek) || 0;
+  const targetPerMember =
+    group.targetAmountPerMember !== undefined && group.targetAmountPerMember !== null
+      ? roundBaht(toAmount(group.targetAmountPerMember))
+      : 200;
+  const lateFeePerWeek = roundBaht(toAmount(group.lateFeePerWeek || 0));
   const isPrevious = period === "previous";
 
   // If previous week requested but no members, handle gracefully
@@ -245,8 +248,11 @@ export function buildOverdueEmbed(
   transactions: Transaction[],
   period: "current" | "previous" = "current"
 ): DiscordEmbed {
-  const targetPerMember = Number(group.targetAmountPerMember) || 200;
-  const lateFeePerWeek = Number(group.lateFeePerWeek) || 0;
+  const targetPerMember =
+    group.targetAmountPerMember !== undefined && group.targetAmountPerMember !== null
+      ? roundBaht(toAmount(group.targetAmountPerMember))
+      : 200;
+  const lateFeePerWeek = roundBaht(toAmount(group.lateFeePerWeek || 0));
   const isPrevious = period === "previous";
 
   if (members.length === 0) {
@@ -502,7 +508,9 @@ export function buildBalanceEmbed(
     const m = memberMap.get(tx.memberId);
     const nick = m?.nickname || tx.senderNameText || "สมาชิก";
     const discordMention = m?.discordUserId ? ` (<@${m.discordUserId}>)` : "";
-    return `${idx + 1}. **${nick}**${discordMention} +฿${formatBaht(tx.amount)} (${tx.date} ${tx.time || ""})`;
+    const amt = roundBaht(toAmount(tx.amount));
+    const amtStr = `${amt < 0 ? "-" : "+"}฿${formatBaht(Math.abs(amt))}`;
+    return `${idx + 1}. **${nick}**${discordMention} ${amtStr} (${tx.date} ${tx.time || ""})`;
   });
 
   const recentText = recentList.length > 0 ? recentList.join("\n") : "ยังไม่มีรายการโอนล่าสุด";
@@ -553,8 +561,11 @@ export function buildMemberPersonalStatusEmbed(
   member: Member,
   transactions: Transaction[]
 ): DiscordEmbed {
-  const targetPerMember = group.targetAmountPerMember || 0;
-  const lateFeePerWeek = group.lateFeePerWeek || 0;
+  const targetPerMember =
+    group.targetAmountPerMember !== undefined && group.targetAmountPerMember !== null
+      ? roundBaht(toAmount(group.targetAmountPerMember))
+      : 200;
+  const lateFeePerWeek = roundBaht(toAmount(group.lateFeePerWeek || 0));
 
   const calc = calculateMemberCarryover(
     member.id,

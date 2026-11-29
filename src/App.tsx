@@ -12,12 +12,14 @@ import { collection, doc, getDoc, setDoc, deleteDoc, updateDoc, onSnapshot, writ
 import { db } from "./lib/firebase";
 import { restoreStarterGroupData } from "./lib/restoreStarterData";
 import {
+  buildUpdatedRuleHistory,
   calculateMemberCarryover,
   formatLateFeeRuleText,
   getBangkokDateString,
   getBangkokTimeString,
   getGroupLateFeeOptions,
   getMondayOfDate,
+  normalizeDateString,
   parseTxDateTime,
   roundBaht,
   toAmount,
@@ -80,6 +82,7 @@ export default function App() {
   const [profileMemberId, setProfileMemberId] = useState<string>(() => localStorage.getItem("sb_profile_member_id") || "");
   const [onboardLoading, setOnboardLoading] = useState(false);
   const [selectedOnboardGroup, setSelectedOnboardGroup] = useState<Group | null>(null);
+  const [editCurrentBalanceNonce, setEditCurrentBalanceNonce] = useState(0);
 
   // Color Theme State: "mint" | "light" | "ocean" | "latte" | "indigo"
   const [currentTheme, setCurrentTheme] = useState<AppTheme>(() => {
@@ -491,13 +494,25 @@ export default function App() {
     }
 
     const newGroupId = `g-${Date.now()}`;
+    const createdAt = new Date().toISOString();
+    const safeTarget = Math.max(1, roundBaht(toAmount(targetPerPerson)));
     const newGroup: Group = {
       id: newGroupId,
       name,
-      targetAmountPerMember: targetPerPerson,
+      targetAmountPerMember: safeTarget,
       description: description || "",
       passcode: trimmedPasscode || "",
-      createdAt: new Date().toISOString(),
+      createdAt,
+      ruleHistory: [
+        {
+          effectiveFrom: createdAt,
+          targetAmountPerMember: safeTarget,
+          lateFeePerWeek: 0,
+          lateFeeMode: "flat",
+          lateFeeIncrement: 0,
+          lateFeeUnit: "week",
+        },
+      ],
     };
 
     try {
@@ -779,66 +794,46 @@ export default function App() {
       }
       await updateDoc(doc(db, "members", memberId), updateData);
 
-      if (newTotalPaid !== undefined) {
+      if (newTotalPaid !== undefined && Number.isFinite(toAmount(newTotalPaid))) {
         const memberTxs = transactions.filter((t) => t.memberId === memberId && t.groupId === activeGroupId);
         const currentTotalPaid = roundBaht(memberTxs.reduce((sum, t) => sum + toAmount(t.amount), 0));
         const targetTotalPaid = roundBaht(toAmount(newTotalPaid));
         const difference = roundBaht(targetTotalPaid - currentTotalPaid);
 
         if (Math.abs(difference) >= 0.01) {
-          if (targetTotalPaid === 0) {
-            const batch = writeBatch(db);
-            memberTxs.forEach((tx) => {
-              batch.delete(doc(db, "transactions", tx.id));
-            });
-            await batch.commit();
-          } else if (memberTxs.length === 0) {
+          const currentWeekStartMs = getMondayOfDate(new Date()).getTime();
+          const existingCurrentWeekAdminTx = memberTxs.find(
+            (tx) =>
+              !tx.isAiParsed &&
+              tx.bank === "ปรับปรุงยอดโดยแอดมิน" &&
+              parseTxDateTime(tx).getTime() >= currentWeekStartMs
+          );
+
+          if (existingCurrentWeekAdminTx) {
+            const updatedAmount = roundBaht(toAmount(existingCurrentWeekAdminTx.amount) + difference);
+            if (Math.abs(updatedAmount) < 0.01) {
+              await deleteDoc(doc(db, "transactions", existingCurrentWeekAdminTx.id));
+            } else {
+              await updateDoc(doc(db, "transactions", existingCurrentWeekAdminTx.id), {
+                amount: updatedAmount,
+                notes: `แอดมินปรับปรุงยอดเงินสะสม (รวมล่าสุด ฿${targetTotalPaid.toLocaleString("th-TH")})`,
+              });
+            }
+          } else {
             const newTransaction: Transaction = {
               id: `t-${Date.now()}`,
               groupId: activeGroupId,
               memberId,
-              amount: targetTotalPaid,
+              amount: difference,
               date: getBangkokDateString(),
               time: getBangkokTimeString(),
               bank: "ปรับปรุงยอดโดยแอดมิน",
               senderNameText: name,
               isAiParsed: false,
-              notes: "แอดมินปรับเปลี่ยนยอดเงินสะสม",
+              notes: `แอดมินปรับปรุงยอดเงินสะสม (฿${currentTotalPaid.toLocaleString("th-TH")} → ฿${targetTotalPaid.toLocaleString("th-TH")})`,
               createdAt: new Date().toISOString(),
             };
             await setDoc(doc(db, "transactions", newTransaction.id), newTransaction);
-          } else if (memberTxs.length === 1) {
-            await updateDoc(doc(db, "transactions", memberTxs[0].id), { amount: targetTotalPaid });
-          } else {
-            const currentWeekStartMs = getMondayOfDate(new Date()).getTime();
-            const existingCurrentWeekAdminTx = memberTxs.find(
-              (tx) =>
-                !tx.isAiParsed &&
-                tx.bank === "ปรับปรุงยอดโดยแอดมิน" &&
-                parseTxDateTime(tx).getTime() >= currentWeekStartMs &&
-                roundBaht(toAmount(tx.amount) + difference) > 0
-            );
-
-            if (existingCurrentWeekAdminTx) {
-              await updateDoc(doc(db, "transactions", existingCurrentWeekAdminTx.id), {
-                amount: roundBaht(toAmount(existingCurrentWeekAdminTx.amount) + difference),
-              });
-            } else {
-              const newTransaction: Transaction = {
-                id: `t-${Date.now()}`,
-                groupId: activeGroupId,
-                memberId,
-                amount: difference,
-                date: getBangkokDateString(),
-                time: getBangkokTimeString(),
-                bank: "ปรับปรุงยอดโดยแอดมิน",
-                senderNameText: name,
-                isAiParsed: false,
-                notes: "แอดมินปรับเปลี่ยนยอดเงิน",
-                createdAt: new Date().toISOString(),
-              };
-              await setDoc(doc(db, "transactions", newTransaction.id), newTransaction);
-            }
           }
         }
       }
@@ -860,11 +855,40 @@ export default function App() {
       return;
     }
     try {
+      const existingGroup = groups.find((g) => g.id === activeGroupId);
+      const safeLateFee = Math.max(0, roundBaht(toAmount(lateFeePerWeek)));
+      const safeIncrement = lateFeeMode === "progressive" ? Math.max(0, roundBaht(toAmount(lateFeeIncrement))) : 0;
+      const isSpecialRule = lateFeeMode === "progressive" || lateFeeUnit === "day";
+      const ruleChanged =
+        existingGroup &&
+        (existingGroup.lateFeeMode !== lateFeeMode ||
+          existingGroup.lateFeeUnit !== lateFeeUnit ||
+          (existingGroup.lateFeeIncrement || 0) !== safeIncrement);
+
+      const nowIso = new Date().toISOString();
+      const lateFeeEffectiveFrom = isSpecialRule
+        ? (ruleChanged || !existingGroup?.lateFeeEffectiveFrom ? nowIso : existingGroup.lateFeeEffectiveFrom)
+        : deleteField();
+
+      const { ruleHistory } = buildUpdatedRuleHistory(
+        existingGroup,
+        {
+          targetAmountPerMember: existingGroup?.targetAmountPerMember ?? 200,
+          lateFeePerWeek: safeLateFee,
+          lateFeeMode,
+          lateFeeIncrement: safeIncrement,
+          lateFeeUnit,
+        },
+        nowIso
+      );
+
       await updateDoc(doc(db, "groups", activeGroupId), {
-        lateFeePerWeek,
+        lateFeePerWeek: safeLateFee,
         lateFeeMode,
-        lateFeeIncrement: lateFeeMode === "progressive" ? Math.max(0, lateFeeIncrement) : 0,
+        lateFeeIncrement: safeIncrement,
         lateFeeUnit,
+        lateFeeEffectiveFrom,
+        ruleHistory,
         lateFeeNote,
       });
     } catch (err) {
@@ -895,10 +919,10 @@ export default function App() {
         amount: difference,
         date: getBangkokDateString(),
         time: getBangkokTimeString(),
-        bank: "กองกลาง (ปรับปรุงยอดรวม)",
-        senderNameText: reason || "ปรับปรุงยอดกองกลางโดยตรง",
+        bank: "ปรับปรุงยอดเงินตอนนี้",
+        senderNameText: reason || "แก้ไขยอดเงินตอนนี้",
         isAiParsed: false,
-        notes: reason || `ปรับปรุงยอดรวมเงินกลุ่ม (เป้าหมายยอดรวม: ฿${targetTotal.toLocaleString("th-TH")})`,
+        notes: reason || `แก้ไขยอดเงินตอนนี้ (ยอดใหม่: ฿${targetTotal.toLocaleString("th-TH")})`,
         createdAt: new Date().toISOString(),
       };
 
@@ -958,14 +982,22 @@ export default function App() {
       alert("เฉพาะหัวหน้าก๊วนเท่านั้นที่สามารถแก้ไขรายการโอนเงินได้");
       return;
     }
+    const safeAmount = roundBaht(toAmount(amount));
+    if (!Number.isFinite(safeAmount) || safeAmount === 0) {
+      alert("จำนวนเงินต้องไม่เป็น 0 บาท");
+      return;
+    }
     try {
+      const existingTx = transactions.find((t) => t.id === txId);
+      const normalizedDate = normalizeDateString(date) || existingTx?.date || getBangkokDateString();
+      const normalizedTime = (time || "").trim() || existingTx?.time || getBangkokTimeString();
       await updateDoc(doc(db, "transactions", txId), {
-        amount,
+        amount: safeAmount,
         memberId,
-        bank,
+        bank: (bank || "").trim() || existingTx?.bank || "เงินสด",
         notes: notes || "",
-        date: date || "",
-        time: time || "",
+        date: normalizedDate,
+        time: normalizedTime,
       });
     } catch (err) {
       console.error("Error editing transaction:", err);
@@ -1155,6 +1187,13 @@ export default function App() {
     createMemberNickname: string | null,
     slipImageUrl?: string | null
   ) => {
+    if (!activeGroupId) return;
+    const safeAmount = roundBaht(toAmount(parsed.amount));
+    if (!Number.isFinite(safeAmount) || safeAmount <= 0) {
+      alert("กรุณาระบุจำนวนเงินโอนที่ถูกต้อง (มากกว่า 0 บาท)");
+      return;
+    }
+
     let finalMemberId = memberId;
 
     try {
@@ -1172,15 +1211,16 @@ export default function App() {
         finalMemberId = newMemberId;
       }
 
-      const safeAmount = roundBaht(toAmount(parsed.amount));
+      const normalizedDate = normalizeDateString(parsed.date) || getBangkokDateString();
+      const normalizedTime = (parsed.time || "").trim() || getBangkokTimeString();
       const newTransaction: Transaction = {
         id: `t-${Date.now()}`,
         groupId: activeGroupId,
         memberId: finalMemberId,
         amount: safeAmount,
-        date: parsed.date || getBangkokDateString(),
-        time: parsed.time || getBangkokTimeString(),
-        bank: parsed.bank,
+        date: normalizedDate,
+        time: normalizedTime,
+        bank: (parsed.bank || "").trim() || "โอนเงินผ่านระบบธนาคาร",
         senderNameText: parsed.senderName,
         isAiParsed: true,
         notes: "สแกนสลิปโอนเงินด้วยระบบ AI อัตโนมัติ",
@@ -1196,7 +1236,7 @@ export default function App() {
         txObj: newTransaction,
         memberId: finalMemberId,
         amount: safeAmount,
-        bank: parsed.bank,
+        bank: newTransaction.bank,
         date: newTransaction.date,
         time: newTransaction.time,
         notes: "สแกนสลิปโอนเงินด้วยระบบ AI อัตโนมัติ",
@@ -1218,12 +1258,18 @@ export default function App() {
     notes?: string,
     slipImageUrl?: string
   ) => {
+    if (!activeGroupId) return;
     if (!isLeader) {
       alert("เฉพาะหัวหน้าก๊วนเท่านั้นที่สามารถบันทึกยอดเงินแบบกรอกมือได้");
       return;
     }
-    const matchedMember = members.find((m) => m.id === memberId);
     const safeAmount = roundBaht(toAmount(amount));
+    if (!Number.isFinite(safeAmount) || safeAmount <= 0) {
+      alert("กรุณาระบุจำนวนเงินที่ถูกต้อง (มากกว่า 0 บาท)");
+      return;
+    }
+    const matchedMember = members.find((m) => m.id === memberId);
+    const cleanBank = (bank || "").trim() || "เงินสด";
     const newTransaction: Transaction = {
       id: `t-${Date.now()}`,
       groupId: activeGroupId,
@@ -1231,7 +1277,7 @@ export default function App() {
       amount: safeAmount,
       date: getBangkokDateString(),
       time: getBangkokTimeString(),
-      bank,
+      bank: cleanBank,
       senderNameText: matchedMember ? matchedMember.name : "กรอกด้วยมือ",
       isAiParsed: false,
       notes: notes || "",
@@ -1248,7 +1294,7 @@ export default function App() {
         txObj: newTransaction,
         memberId,
         amount: safeAmount,
-        bank,
+        bank: cleanBank,
         date: newTransaction.date,
         time: newTransaction.time,
         notes,
@@ -1487,16 +1533,46 @@ export default function App() {
     }
 
     try {
+      const existingGroup = groups.find((g) => g.id === activeGroupId);
+      const safeTargetAmount = Math.max(1, roundBaht(toAmount(editTargetAmount)));
+      const safeLateFeePerWeek = Math.max(0, roundBaht(toAmount(editLateFeePerWeek)));
+      const nextIncrement =
+        editLateFeeMode === "progressive" ? Math.max(0, roundBaht(toAmount(editLateFeeIncrement))) : 0;
+      const isSpecialRule = editLateFeeMode === "progressive" || editLateFeeUnit === "day";
+      const prevMode = existingGroup?.lateFeeMode || "flat";
+      const prevUnit = existingGroup?.lateFeeUnit || "week";
+      const prevIncrement = existingGroup?.lateFeeIncrement || 0;
+      const ruleChanged =
+        prevMode !== editLateFeeMode || prevUnit !== editLateFeeUnit || prevIncrement !== nextIncrement;
+      const nowIso = new Date().toISOString();
+      const nextEffectiveFrom = isSpecialRule
+        ? (ruleChanged || !existingGroup?.lateFeeEffectiveFrom ? nowIso : existingGroup.lateFeeEffectiveFrom)
+        : deleteField();
+
+      const { ruleHistory } = buildUpdatedRuleHistory(
+        existingGroup,
+        {
+          targetAmountPerMember: safeTargetAmount,
+          lateFeePerWeek: safeLateFeePerWeek,
+          lateFeeMode: editLateFeeMode,
+          lateFeeIncrement: nextIncrement,
+          lateFeeUnit: editLateFeeUnit,
+        },
+        nowIso
+      );
+
       const groupRef = doc(db, "groups", activeGroupId);
       await setDoc(
         groupRef,
         {
           name: editGroupName.trim(),
-          targetAmountPerMember: editTargetAmount,
-          lateFeePerWeek: Math.max(0, Number(editLateFeePerWeek) || 0),
+          targetAmountPerMember: safeTargetAmount,
+          lateFeePerWeek: safeLateFeePerWeek,
           lateFeeMode: editLateFeeMode,
-          lateFeeIncrement: editLateFeeMode === "progressive" ? Math.max(0, Number(editLateFeeIncrement) || 0) : 0,
+          lateFeeIncrement: nextIncrement,
           lateFeeUnit: editLateFeeUnit,
+          lateFeeEffectiveFrom: nextEffectiveFrom,
+          ruleHistory,
           lateFeeNote: editLateFeeNote.trim(),
           description: editGroupDesc.trim(),
           passcode: editGroupPasscode.trim(),
@@ -2026,6 +2102,7 @@ export default function App() {
         onUpdateProfile={handleUpdateProfile}
         onOpenGroupSettings={openGroupSettingsModal}
         onUpdateGroupTotalMoney={handleUpdateGroupTotalMoney}
+        editTotalTrigger={editCurrentBalanceNonce}
         currentTheme={currentTheme}
         onChangeTheme={handleChangeTheme}
       />
@@ -2269,6 +2346,7 @@ export default function App() {
                 <div className="max-w-4xl mx-auto">
                   <SlipUploader
                     members={activeMembers}
+                    existingTransactions={activeTransactions}
                     onUploadSuccess={handleSlipUploadSuccess}
                     activeGroupId={activeGroupId}
                     profileMemberId={profileMemberId}
@@ -2360,6 +2438,7 @@ export default function App() {
                   lateFeeMode={activeGroup.lateFeeMode || "flat"}
                   lateFeeIncrement={activeGroup.lateFeeIncrement || 0}
                   lateFeeUnit={activeGroup.lateFeeUnit || "week"}
+                  lateFeeEffectiveFrom={activeGroup.lateFeeEffectiveFrom}
                   lateFeeNote={activeGroup.lateFeeNote || ""}
                   groupCreatedAt={activeGroup.createdAt}
                   onAddMember={handleAddMember}
@@ -2368,6 +2447,7 @@ export default function App() {
                   onUpdateMemberCustomLateFee={handleUpdateMemberCustomLateFee}
                   onUpdateLateFee={handleUpdateGroupLateFee}
                   onOpenGroupSettings={openGroupSettingsModal}
+                  onRequestEditGroupTotal={() => setEditCurrentBalanceNonce((n) => n + 1)}
                   onBroadcastOverdueToDiscord={() => {
                     if (activeGroup.discordOverdueWebhookUrl) {
                       handleBroadcastOverdueList("current");
@@ -2400,12 +2480,31 @@ export default function App() {
                     </p>
                   </div>
 
-                  <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 shadow-sm">
-                    <p className="text-xs text-slate-400 font-sans">💰 ยอดเงินโอนสะสมจริง</p>
-                    <p className="text-xl font-bold font-mono text-teal-400 mt-1">
-                      ฿{totalAmountCollected.toLocaleString("th-TH", { minimumFractionDigits: 2 })}
-                    </p>
-                    <p className="text-[11px] text-slate-500 mt-1">{activeTransactions.length} รายการโอน</p>
+                  <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 shadow-sm flex flex-col justify-between">
+                    <div>
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="text-xs text-slate-400 font-sans">💰 ยอดเงินตอนนี้</p>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (isLeader) {
+                              setEditCurrentBalanceNonce((n) => n + 1);
+                            } else {
+                              openGroupSettingsModal();
+                            }
+                          }}
+                          className="px-2 py-0.5 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 rounded-lg text-[10px] font-sans font-semibold transition cursor-pointer flex items-center gap-1"
+                          title={isLeader ? "แก้ไขยอดเงินตอนนี้" : "เข้าสู่โหมดหัวหน้าเพื่อแก้ไขยอดเงินตอนนี้"}
+                        >
+                          <Pencil className="w-2.5 h-2.5" />
+                          <span>แก้ไข</span>
+                        </button>
+                      </div>
+                      <p className="text-xl font-bold font-mono text-teal-400 mt-1">
+                        ฿{totalAmountCollected.toLocaleString("th-TH", { minimumFractionDigits: 2 })}
+                      </p>
+                    </div>
+                    <p className="text-[11px] text-slate-500 mt-1">{activeTransactions.length} รายการโอน/ปรับยอด</p>
                   </div>
 
                   <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 shadow-sm">
@@ -3073,6 +3172,9 @@ export default function App() {
                               : "ตัดรอบคิดค่าปรับอัตโนมัติทุกวันจันทร์ เวลา 00:00 น."}
                           </p>
                         )}
+                        <p className="text-[10px] text-emerald-300/90 pt-1 border-t border-slate-800/80">
+                          🛡️ ระบบป้องกันยอดย้อนหลัง: การเปลี่ยนเป้าหมายหรือค่าปรับจะ<strong>เริ่มมีผลตั้งแต่รอบปัจจุบันเป็นต้นไป</strong> โดยไม่ไปแก้ยอดค้างของสัปดาห์ก่อนๆ ที่ปิดรอบไปแล้ว
+                        </p>
                       </div>
                     </div>
 

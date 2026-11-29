@@ -1,5 +1,5 @@
 import React, { useState, useRef } from "react";
-import { Member, ParsedSlipResult } from "../types";
+import { Member, ParsedSlipResult, Transaction } from "../types";
 import { UploadCloud, FileText, Check, AlertCircle, Loader2, RefreshCw, UserPlus, Copy } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import { safeFetchJson } from "../lib/safeApi";
@@ -7,6 +7,7 @@ import { getBangkokDateString, getBangkokTimeString, normalizeDateString, roundB
 
 interface SlipUploaderProps {
   members: Member[];
+  existingTransactions?: Transaction[];
   onUploadSuccess: (
     parsed: ParsedSlipResult,
     memberId: string,
@@ -23,6 +24,7 @@ interface SlipUploaderProps {
 
 export default function SlipUploader({
   members,
+  existingTransactions = [],
   onUploadSuccess,
   activeGroupId,
   profileMemberId = "",
@@ -57,6 +59,23 @@ export default function SlipUploader({
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const cameraInputRef = useRef<HTMLInputElement>(null);
+  const isSubmittingRef = useRef(false);
+
+  const duplicateTxMatch = parsedResult
+    ? existingTransactions.find((tx) => {
+        if (createNewMember || !selectedMemberId) return false;
+        if (tx.memberId !== selectedMemberId) return false;
+        const parsedAmt = roundBaht(toAmount(parsedResult.amount));
+        const txAmt = roundBaht(toAmount(tx.amount));
+        if (parsedAmt <= 0 || Math.abs(parsedAmt - txAmt) >= 0.01) return false;
+        const parsedDate = normalizeDateString(parsedResult.date);
+        const txDate = normalizeDateString(tx.date);
+        if (!parsedDate || parsedDate !== txDate) return false;
+        const pTime = (parsedResult.time || "").trim().slice(0, 5);
+        const tTime = (tx.time || "").trim().slice(0, 5);
+        return !pTime || !tTime || pTime === tTime;
+      })
+    : undefined;
 
   const handleCopyAccount = () => {
     navigator.clipboard.writeText("132-2539319");
@@ -300,11 +319,11 @@ export default function SlipUploader({
   // Form submit handler
   const handleConfirmSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!parsedResult) return;
+    if (!parsedResult || isSubmittingRef.current) return;
 
     // Validate manual override modifications
     const finalAmount = roundBaht(toAmount(parsedResult.amount));
-    if (isNaN(finalAmount) || finalAmount <= 0) {
+    if (!Number.isFinite(finalAmount) || finalAmount <= 0) {
       alert("กรุณาระบุจำนวนเงินโอนที่ถูกต้อง");
       return;
     }
@@ -319,53 +338,58 @@ export default function SlipUploader({
       return;
     }
 
-    const normalizedDate = normalizeDateString(parsedResult.date) || getBangkokDateString();
-    const normalizedResult: ParsedSlipResult = {
-      ...parsedResult,
-      amount: finalAmount,
-      date: normalizedDate,
-      time: (parsedResult.time || "").trim() || getBangkokTimeString(),
-    };
+    isSubmittingRef.current = true;
+    try {
+      const normalizedDate = normalizeDateString(parsedResult.date) || getBangkokDateString();
+      const normalizedResult: ParsedSlipResult = {
+        ...parsedResult,
+        amount: finalAmount,
+        date: normalizedDate,
+        time: (parsedResult.time || "").trim() || getBangkokTimeString(),
+      };
 
-    onUploadSuccess(
-      normalizedResult,
-      createNewMember ? "new" : selectedMemberId,
-      createNewMember ? parsedResult.senderName : null,
-      createNewMember ? newMemberNickname : null,
-      slipImageBase64
-    );
+      onUploadSuccess(
+        normalizedResult,
+        createNewMember ? "new" : selectedMemberId,
+        createNewMember ? parsedResult.senderName : null,
+        createNewMember ? newMemberNickname : null,
+        slipImageBase64
+      );
 
-    // Show success info panel
-    const matched = members.find((m) => m.id === selectedMemberId);
-    setSuccessInfo({
-      amount: finalAmount,
-      nickname: createNewMember ? (newMemberNickname || "เพื่อนใหม่") : (matched?.nickname || matched?.name || "เพื่อน"),
-      isNew: createNewMember,
-      senderName: parsedResult.senderName || "ผู้โอนเงิน",
-      bank: parsedResult.bank || "ธนาคาร",
-      date: parsedResult.date,
-      time: parsedResult.time,
-      method: parsedResult.method || "Gemini AI",
-    });
-
-    // Automatically reset / dismiss after 6 seconds
-    const targetAmount = finalAmount;
-    const targetSender = parsedResult.senderName;
-    setTimeout(() => {
-      setSuccessInfo((prev) => {
-        if (prev && prev.amount === targetAmount && prev.senderName === targetSender) {
-          return null;
-        }
-        return prev;
+      // Show success info panel
+      const matched = members.find((m) => m.id === selectedMemberId);
+      setSuccessInfo({
+        amount: finalAmount,
+        nickname: createNewMember ? (newMemberNickname || "เพื่อนใหม่") : (matched?.nickname || matched?.name || "เพื่อน"),
+        isNew: createNewMember,
+        senderName: parsedResult.senderName || "ผู้โอนเงิน",
+        bank: parsedResult.bank || "ธนาคาร",
+        date: normalizedResult.date,
+        time: normalizedResult.time,
+        method: parsedResult.method || "Gemini AI",
       });
-    }, 6000);
 
-    // Reset Form
-    setParsedResult(null);
-    setSlipImageBase64(null);
-    setSelectedMemberId("");
-    setCreateNewMember(false);
-    setNewMemberNickname("");
+      // Automatically reset / dismiss after 6 seconds
+      const targetAmount = finalAmount;
+      const targetSender = parsedResult.senderName;
+      setTimeout(() => {
+        setSuccessInfo((prev) => {
+          if (prev && prev.amount === targetAmount && prev.senderName === targetSender) {
+            return null;
+          }
+          return prev;
+        });
+      }, 6000);
+
+      // Reset Form
+      setParsedResult(null);
+      setSlipImageBase64(null);
+      setSelectedMemberId("");
+      setCreateNewMember(false);
+      setNewMemberNickname("");
+    } finally {
+      isSubmittingRef.current = false;
+    }
   };
 
   return (
@@ -386,7 +410,7 @@ export default function SlipUploader({
           >
             <Loader2 className="w-10 h-10 text-emerald-400 animate-spin mb-4" />
             <p className="text-sm text-slate-200 font-medium font-sans animate-pulse">{loadingStep}</p>
-            <p className="text-xs text-slate-500 font-sans mt-1">ระบบวิเคราะห์: เซิร์ฟเวอร์หลัก (AI สแกนสลิปอัตโนมัติ)</p>
+            <p className="text-xs text-slate-500 font-sans mt-1">ระบบวิเคราะห์: เซิร์ฟเวอร์หลัก (QR + OCR + AI สแกนสลิปอัตโนมัติ)</p>
           </motion.div>
         )}
 
@@ -572,7 +596,7 @@ export default function SlipUploader({
             <div className="flex justify-between items-center pb-3 border-b border-slate-800 mb-4">
               <span className="text-xs font-mono font-bold text-emerald-400 bg-emerald-500/10 px-2.5 py-1 rounded-full border border-emerald-500/20 flex items-center gap-1.5">
                 <span className="inline-block w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" />
-                สแกนสำเร็จด้วย {parsedResult.method || "เซิร์ฟเวอร์หลัก (Gemini AI)"}
+                สแกนสำเร็จด้วย {parsedResult.method || "QR + OCR (Script)"}
               </span>
               <button
                 type="button"
@@ -586,13 +610,46 @@ export default function SlipUploader({
               </button>
             </div>
 
+            {(parsedResult.qrPayload || parsedResult.ref || typeof parsedResult.confidence === "number") && (
+              <div className="mb-4 px-3 py-2 bg-slate-900/70 border border-slate-700/70 rounded-xl flex flex-wrap items-center justify-between gap-2 text-[11px] font-sans">
+                <div className="flex items-center gap-2 text-slate-300 min-w-0">
+                  {parsedResult.qrPayload && (
+                    <span className="px-2 py-0.5 rounded-md bg-emerald-500/15 text-emerald-300 font-semibold border border-emerald-500/20">
+                      QR ตรวจพบ
+                    </span>
+                  )}
+                  {parsedResult.ref && (
+                    <span className="font-mono text-slate-300 truncate">
+                      อ้างอิง: <strong className="text-slate-100">{parsedResult.ref}</strong>
+                    </span>
+                  )}
+                </div>
+                {typeof parsedResult.confidence === "number" && parsedResult.confidence > 0 && (
+                  <span className="text-slate-400 font-mono">
+                    OCR: {parsedResult.confidence}%
+                  </span>
+                )}
+              </div>
+            )}
+
             <form onSubmit={handleConfirmSubmit} className="space-y-4">
               {!parsedResult.isSuccess && (
                 <div className="bg-amber-500/10 border border-amber-500/20 text-amber-400 p-3 rounded-xl flex items-start gap-2.5 text-xs">
                   <AlertCircle className="w-4 h-4 flex-shrink-0 mt-0.5" />
                   <div>
                     <span className="font-bold block mb-0.5">โปรดตรวจสอบรายละเอียดสลิป:</span>
-                    <span className="text-slate-300">AI ตรวจไม่พบข้อความโอนเงินสำเร็จหรืออาจไม่ใช่ไฟล์ภาพสลิปที่สมบูรณ์ กรุณาตรวจสอบยอดเงินและชื่อผู้โอนให้มั่นใจก่อนกดบันทึก</span>
+                    <span className="text-slate-300">ระบบตรวจไม่พบข้อความโอนเงินสำเร็จหรืออาจไม่ใช่ไฟล์ภาพสลิปที่สมบูรณ์ กรุณาตรวจสอบยอดเงินและชื่อผู้โอนให้มั่นใจก่อนกดบันทึก</span>
+                  </div>
+                </div>
+              )}
+              {duplicateTxMatch && (
+                <div className="bg-rose-500/10 border border-rose-500/30 text-rose-300 p-3 rounded-xl flex items-start gap-2.5 text-xs">
+                  <AlertCircle className="w-4 h-4 flex-shrink-0 mt-0.5 text-rose-400" />
+                  <div>
+                    <span className="font-bold block mb-0.5">⚠️ พบรายการยอดเดียวกันที่บันทึกไว้แล้ว!</span>
+                    <span className="text-slate-300">
+                      สมาชิกคนนี้มีรายการ ฿{duplicateTxMatch.amount.toLocaleString("th-TH")} วันที่ {duplicateTxMatch.date} เวลา {duplicateTxMatch.time} อยู่ในระบบแล้ว กรุณาตรวจสอบว่าไม่ใช่สลิปซ้ำก่อนกดยืนยัน
+                    </span>
                   </div>
                 </div>
               )}

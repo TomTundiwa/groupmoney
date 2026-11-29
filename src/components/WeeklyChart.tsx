@@ -237,8 +237,8 @@ export default function WeeklyChart({ transactions, members }: WeeklyChartProps)
                       <td className="py-2.5 font-mono text-slate-400">
                         {tx.bank}
                       </td>
-                      <td className="py-2.5 text-right font-mono font-semibold text-emerald-400">
-                        ฿{tx.amount.toLocaleString("th-TH", { minimumFractionDigits: 2 })}
+                      <td className={`py-2.5 text-right font-mono font-semibold ${tx.amount < 0 ? "text-rose-400" : "text-emerald-400"}`}>
+                        {tx.amount < 0 ? "-" : ""}฿{Math.abs(tx.amount).toLocaleString("th-TH", { minimumFractionDigits: 2 })}
                       </td>
                     </tr>
                   ))}

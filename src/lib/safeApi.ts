@@ -231,8 +231,11 @@ export function createClientOverdueEmbed(
   period: "current" | "previous" = "current"
 ) {
   const isPrevious = period === "previous";
-  const targetPerMember = Number(group.targetAmountPerMember) || 200;
-  const lateFeePerWeek = Number(group.lateFeePerWeek) || 0;
+  const targetPerMember =
+    group.targetAmountPerMember !== undefined && group.targetAmountPerMember !== null
+      ? roundBaht(toAmount(group.targetAmountPerMember))
+      : 200;
+  const lateFeePerWeek = roundBaht(toAmount(group.lateFeePerWeek || 0));
 
   if (members.length === 0) {
     return {

@@ -3,6 +3,7 @@ import { Transaction, Member } from "../types";
 import { FileText, Plus, Search, Trash2, SlidersHorizontal, Sparkles, PlusCircle, Lock, Edit2, Check, X, ChevronLeft, ChevronRight, FileImage, Image as ImageIcon, LayoutGrid, List, AppWindow } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import SlipImageViewerModal from "./SlipImageViewerModal";
+import { normalizeDateString, roundBaht, toAmount } from "../lib/carryover";
 
 interface TransactionHistoryProps {
   transactions: Transaction[];
@@ -63,8 +64,9 @@ export default function TransactionHistory({
 
   const handleAddSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!manualMemberId || manualAmount <= 0) return;
-    onAddManualTransaction(manualAmount, manualMemberId, manualBank, manualNotes, manualSlipImage || undefined);
+    const safeAmount = roundBaht(toAmount(manualAmount));
+    if (!manualMemberId || !Number.isFinite(safeAmount) || safeAmount <= 0) return;
+    onAddManualTransaction(safeAmount, manualMemberId, manualBank, manualNotes, manualSlipImage || undefined);
 
     // Reset fields
     setManualAmount(0);
@@ -99,10 +101,11 @@ export default function TransactionHistory({
   };
 
   const handleSaveEditTx = (id: string) => {
-    const parsedAmount = typeof editAmount === "string" ? parseFloat(editAmount) : editAmount;
-    if (isNaN(parsedAmount) || parsedAmount <= 0) return;
+    const parsedAmount = roundBaht(toAmount(editAmount));
+    if (!Number.isFinite(parsedAmount) || parsedAmount === 0) return;
+    const normalizedDate = normalizeDateString(editDate) || editDate;
     if (onEditTransaction) {
-      onEditTransaction(id, parsedAmount, editMemberId, editBank, editNotes, editDate, editTime);
+      onEditTransaction(id, parsedAmount, editMemberId, editBank, editNotes, normalizedDate, editTime);
     }
     setEditingTxId(null);
   };
@@ -560,9 +563,9 @@ export default function TransactionHistory({
                       {/* Amount & Bank Channel */}
                       <div className="flex items-baseline justify-between gap-2 mb-2">
                         <div>
-                          <span className="text-[10px] text-slate-500 font-sans block">ยอดเงินโอน</span>
-                          <span className="text-lg font-bold font-mono text-emerald-400 tracking-tight">
-                            ฿{tx.amount.toLocaleString("th-TH", { minimumFractionDigits: 2 })}
+                          <span className="text-[10px] text-slate-500 font-sans block">ยอดเงิน</span>
+                          <span className={`text-lg font-bold font-mono tracking-tight ${tx.amount < 0 ? "text-rose-400" : "text-emerald-400"}`}>
+                            {tx.amount < 0 ? "-" : ""}฿{Math.abs(tx.amount).toLocaleString("th-TH", { minimumFractionDigits: 2 })}
                           </span>
                         </div>
                         <div className="text-right">
@@ -808,8 +811,8 @@ export default function TransactionHistory({
                         <td className="py-3 pr-2 text-slate-400 truncate max-w-[150px]" title={tx.notes}>
                           {tx.notes || "-"}
                         </td>
-                        <td className="py-3 text-right font-mono font-semibold text-emerald-400">
-                          ฿{tx.amount.toLocaleString("th-TH", { minimumFractionDigits: 2 })}
+                        <td className={`py-3 text-right font-mono font-semibold ${tx.amount < 0 ? "text-rose-400" : "text-emerald-400"}`}>
+                          {tx.amount < 0 ? "-" : ""}฿{Math.abs(tx.amount).toLocaleString("th-TH", { minimumFractionDigits: 2 })}
                         </td>
                         <td className="py-3 text-right pl-2">
                           {isLeader && (

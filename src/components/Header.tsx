@@ -28,6 +28,7 @@ interface HeaderProps {
   onUpdateProfile?: (nickname: string, realName: string, emoji: string, memberId: string) => void;
   onOpenGroupSettings?: () => void;
   onUpdateGroupTotalMoney?: (newTotal: number, reason?: string) => Promise<void> | void;
+  editTotalTrigger?: number;
   currentTheme?: AppTheme;
   onChangeTheme?: (theme: AppTheme) => void;
 }
@@ -54,6 +55,7 @@ export default function Header({
   onUpdateProfile,
   onOpenGroupSettings,
   onUpdateGroupTotalMoney,
+  editTotalTrigger = 0,
   currentTheme = "mint",
   onChangeTheme,
 }: HeaderProps) {
@@ -69,7 +71,9 @@ export default function Header({
 
   // Edit Group Total Modal states
   const [showEditTotalModal, setShowEditTotalModal] = useState(false);
+  const [editTotalMode, setEditTotalMode] = useState<"set" | "delta">("set");
   const [editTotalInput, setEditTotalInput] = useState("");
+  const [editDeltaInput, setEditDeltaInput] = useState("");
   const [editTotalReason, setEditTotalReason] = useState("");
   const [isUpdatingTotal, setIsUpdatingTotal] = useState(false);
 
@@ -247,6 +251,28 @@ export default function Header({
   const progressPercent = totalTarget > 0
     ? Math.min(Math.round((currentWeekProgressCollected / totalTarget) * 100), 100)
     : 0;
+
+  const openEditTotalBalanceModal = () => {
+    setEditTotalMode("set");
+    setEditTotalInput(String(totalCollected));
+    setEditDeltaInput("");
+    setEditTotalReason("แก้ไขยอดเงินตอนนี้");
+    setShowEditTotalModal(true);
+  };
+
+  React.useEffect(() => {
+    if (editTotalTrigger > 0 && activeGroup && isLeader && onUpdateGroupTotalMoney) {
+      openEditTotalBalanceModal();
+    }
+  }, [editTotalTrigger]);
+
+  const parsedSetTotal = parseFloat(editTotalInput);
+  const parsedDelta = parseFloat(editDeltaInput);
+  const previewNewTotal =
+    editTotalMode === "set"
+      ? (isNaN(parsedSetTotal) ? totalCollected : roundBaht(parsedSetTotal))
+      : roundBaht(totalCollected + (isNaN(parsedDelta) ? 0 : parsedDelta));
+  const previewDiff = roundBaht(previewNewTotal - totalCollected);
 
   return (
     <header className="w-full bg-slate-900 border-b border-slate-800 text-slate-100 py-6" id="app-header">
@@ -524,33 +550,40 @@ export default function Header({
         {/* Stats Summary Panel */}
         {activeGroup && (
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mt-8" id="stats-panel">
-            {/* Stat 1: Total Collected */}
+            {/* Stat 1: Current Balance */}
             <div className="bg-slate-800/40 border border-slate-800/80 rounded-2xl p-4 flex items-center justify-between gap-2 relative group">
-              <div className="flex items-center gap-3">
+              <div className="flex items-center gap-3 min-w-0">
                 <div className="p-3 bg-emerald-500/10 text-emerald-400 rounded-xl border border-emerald-500/10 shrink-0">
                   <PiggyBank className="w-6 h-6" />
                 </div>
-                <div>
-                  <p className="text-xs text-slate-400 font-sans">เก็บยอดทั้งหมดได้</p>
-                  <div className="flex items-center gap-2 mt-0.5">
+                <div className="min-w-0">
+                  <p className="text-xs text-slate-400 font-sans">ยอดเงินตอนนี้</p>
+                  <div className="flex flex-wrap items-center gap-2 mt-0.5">
                     <p className="text-xl md:text-2xl font-bold text-slate-100 font-mono">
                       ฿{totalCollected.toLocaleString("th-TH", { minimumFractionDigits: 2 })}
                     </p>
-                    {isLeader && onUpdateGroupTotalMoney && (
+                    {isLeader && onUpdateGroupTotalMoney ? (
                       <button
                         type="button"
-                        onClick={() => {
-                          setEditTotalInput(String(totalCollected));
-                          setEditTotalReason("ปรับปรุงยอดกองกลางโดยตรง");
-                          setShowEditTotalModal(true);
-                        }}
-                        className="p-1.5 bg-slate-800/90 hover:bg-emerald-500/20 text-slate-400 hover:text-emerald-300 border border-slate-700 hover:border-emerald-500/40 rounded-lg text-xs transition cursor-pointer flex items-center gap-1 shadow-sm active:scale-95"
-                        title="แก้ไขยอดรวมของเงินกลุ่ม (เฉพาะหัวหน้าก๊วน)"
+                        onClick={openEditTotalBalanceModal}
+                        className="px-2 py-1 bg-slate-800/90 hover:bg-emerald-500/20 text-emerald-300 hover:text-emerald-200 border border-emerald-500/30 hover:border-emerald-500/50 rounded-lg text-[10px] font-sans font-semibold transition cursor-pointer flex items-center gap-1 shadow-sm active:scale-95"
+                        title="แก้ไขยอดเงินตอนนี้ของกลุ่ม (เฉพาะหัวหน้าก๊วน)"
+                        id="edit-current-balance-btn"
                       >
-                        <Edit2 className="w-3.5 h-3.5" />
-                        <span className="text-[10px] font-sans hidden sm:inline">แก้ไขยอดรวม</span>
+                        <Edit2 className="w-3 h-3" />
+                        <span>แก้ไขยอดเงิน</span>
                       </button>
-                    )}
+                    ) : !isLeader && onOpenGroupSettings ? (
+                      <button
+                        type="button"
+                        onClick={onOpenGroupSettings}
+                        className="px-2 py-1 bg-slate-800/70 hover:bg-amber-500/15 text-slate-400 hover:text-amber-300 border border-slate-700 hover:border-amber-500/40 rounded-lg text-[10px] font-sans transition cursor-pointer flex items-center gap-1"
+                        title="เข้าสู่โหมดหัวหน้าก๊วนเพื่อแก้ไขยอดเงินตอนนี้"
+                      >
+                        <Lock className="w-3 h-3" />
+                        <span className="hidden sm:inline">หัวหน้าแก้ไข</span>
+                      </button>
+                    ) : null}
                   </div>
                 </div>
               </div>
@@ -1103,7 +1136,7 @@ export default function Header({
                   </div>
                   <div>
                     <h3 className="text-base font-bold text-slate-100 font-sans">
-                      แก้ไขยอดรวมของเงินกลุ่ม
+                      แก้ไขยอดเงินตอนนี้
                     </h3>
                     <p className="text-[11px] text-slate-400 font-sans">
                       {activeGroup?.name || "ก๊วนปัจจุบัน"}
@@ -1122,15 +1155,18 @@ export default function Header({
               <form
                 onSubmit={async (e) => {
                   e.preventDefault();
-                  const parsed = parseFloat(editTotalInput);
-                  if (isNaN(parsed) || parsed < 0) {
-                    alert("กรุณาระบุจำนวนเงินรวมที่ถูกต้อง (ตัวเลขมากกว่าหรือเท่ากับ 0)");
+                  if (isNaN(previewNewTotal) || previewNewTotal < 0) {
+                    alert("ยอดเงินใหม่ต้องเป็นตัวเลขที่มากกว่าหรือเท่ากับ 0 บาท");
+                    return;
+                  }
+                  if (Math.abs(previewDiff) < 0.01) {
+                    setShowEditTotalModal(false);
                     return;
                   }
                   if (onUpdateGroupTotalMoney) {
                     setIsUpdatingTotal(true);
                     try {
-                      await onUpdateGroupTotalMoney(parsed, editTotalReason.trim() || undefined);
+                      await onUpdateGroupTotalMoney(previewNewTotal, editTotalReason.trim() || undefined);
                       setShowEditTotalModal(false);
                     } finally {
                       setIsUpdatingTotal(false);
@@ -1139,52 +1175,136 @@ export default function Header({
                 }}
                 className="space-y-4 text-xs"
               >
-                <div className="bg-slate-900/60 border border-slate-700/50 rounded-2xl p-3.5 space-y-1.5">
+                {/* Mode Toggle */}
+                <div className="grid grid-cols-2 gap-1.5 bg-slate-900/90 p-1 rounded-xl border border-slate-700/70">
+                  <button
+                    type="button"
+                    onClick={() => setEditTotalMode("set")}
+                    className={`py-2 px-3 rounded-lg font-sans font-bold text-xs transition cursor-pointer ${
+                      editTotalMode === "set"
+                        ? "bg-emerald-500 text-slate-950 shadow-sm"
+                        : "text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    ตั้งยอดเงินตอนนี้ใหม่
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEditTotalMode("delta")}
+                    className={`py-2 px-3 rounded-lg font-sans font-bold text-xs transition cursor-pointer ${
+                      editTotalMode === "delta"
+                        ? "bg-emerald-500 text-slate-950 shadow-sm"
+                        : "text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    + เพิ่ม / - หักเงินออก
+                  </button>
+                </div>
+
+                {/* Current -> New Preview */}
+                <div className="bg-slate-900/60 border border-slate-700/50 rounded-2xl p-3.5 space-y-2">
                   <div className="flex justify-between items-center text-slate-400">
-                    <span>ยอดรวมปัจจุบันในระบบ:</span>
-                    <span className="font-mono text-emerald-400 font-bold text-sm">
+                    <span>ยอดเงินตอนนี้ในระบบ:</span>
+                    <span className="font-mono text-slate-200 font-bold text-sm">
                       ฿{totalCollected.toLocaleString("th-TH", { minimumFractionDigits: 2 })}
                     </span>
                   </div>
-                  <p className="text-[10px] text-slate-400 leading-relaxed font-sans">
-                    💡 ระบบจะคำนวณส่วนต่างและบันทึกรายการปรับปรุงยอดเงินกองกลางของกลุ่มให้ทันทีโดยอัตโนมัติ
-                  </p>
-                </div>
-
-                <div>
-                  <label className="block text-slate-300 font-semibold mb-1.5 flex items-center justify-between">
-                    <span>ระบุยอดเงินรวมใหม่ที่ต้องการ (บาท):</span>
-                    <span className="text-[10px] text-emerald-400 font-mono">฿ THB</span>
-                  </label>
-                  <div className="relative">
-                    <input
-                      type="number"
-                      step="any"
-                      min="0"
-                      required
-                      value={editTotalInput}
-                      onChange={(e) => setEditTotalInput(e.target.value)}
-                      placeholder="เช่น 2500 หรือ 5000"
-                      className="w-full pl-8 pr-4 py-3 bg-slate-900 border border-slate-700 rounded-xl text-base font-mono font-bold focus:outline-none focus:border-emerald-500 text-slate-100 transition shadow-inner"
-                    />
-                    <DollarSign className="w-4 h-4 text-slate-400 absolute left-2.5 top-3.5" />
+                  <div className="flex justify-between items-center text-slate-400 border-t border-slate-800 pt-2">
+                    <span>ยอดใหม่หลังบันทึก:</span>
+                    <div className="text-right">
+                      <span className={`font-mono font-bold text-sm ${previewNewTotal < 0 ? "text-rose-400" : "text-emerald-400"}`}>
+                        ฿{previewNewTotal.toLocaleString("th-TH", { minimumFractionDigits: 2 })}
+                      </span>
+                      {Math.abs(previewDiff) >= 0.01 && (
+                        <span className={`ml-1.5 text-[11px] font-mono font-semibold ${previewDiff > 0 ? "text-emerald-300" : "text-rose-300"}`}>
+                          ({previewDiff > 0 ? "+" : "-"}฿{Math.abs(previewDiff).toLocaleString("th-TH", { minimumFractionDigits: 2 })})
+                        </span>
+                      )}
+                    </div>
                   </div>
                 </div>
 
-                {/* Quick Presets */}
-                <div className="flex flex-wrap gap-1.5">
-                  <span className="text-[10px] text-slate-400 w-full mb-0.5 font-sans">ทางลัดปรับยอด:</span>
-                  {[0, 1000, 2000, 3000, 5000, 10000].map((amt) => (
-                    <button
-                      key={amt}
-                      type="button"
-                      onClick={() => setEditTotalInput(String(amt))}
-                      className="px-2.5 py-1 bg-slate-900/80 hover:bg-slate-700 border border-slate-700 text-slate-300 hover:text-emerald-300 rounded-lg text-[11px] font-mono transition cursor-pointer"
-                    >
-                      ฿{amt.toLocaleString("th-TH")}
-                    </button>
-                  ))}
-                </div>
+                {editTotalMode === "set" ? (
+                  <>
+                    <div>
+                      <label className="block text-slate-300 font-semibold mb-1.5 flex items-center justify-between">
+                        <span>ระบุยอดเงินตอนนี้ที่ต้องการ (บาท):</span>
+                        <span className="text-[10px] text-emerald-400 font-mono">฿ THB</span>
+                      </label>
+                      <div className="relative">
+                        <input
+                          type="number"
+                          step="any"
+                          min="0"
+                          required
+                          value={editTotalInput}
+                          onChange={(e) => setEditTotalInput(e.target.value)}
+                          placeholder="เช่น 2500 หรือ 5000"
+                          className="w-full pl-8 pr-4 py-3 bg-slate-900 border border-slate-700 rounded-xl text-base font-mono font-bold focus:outline-none focus:border-emerald-500 text-slate-100 transition shadow-inner"
+                        />
+                        <DollarSign className="w-4 h-4 text-slate-400 absolute left-2.5 top-3.5" />
+                      </div>
+                    </div>
+
+                    {/* Quick Presets */}
+                    <div className="flex flex-wrap gap-1.5">
+                      <span className="text-[10px] text-slate-400 w-full mb-0.5 font-sans">ทางลัดตั้งยอด:</span>
+                      {[0, 500, 1000, 2000, 3000, 5000, 10000].map((amt) => (
+                        <button
+                          key={amt}
+                          type="button"
+                          onClick={() => setEditTotalInput(String(amt))}
+                          className="px-2.5 py-1 bg-slate-900/80 hover:bg-slate-700 border border-slate-700 text-slate-300 hover:text-emerald-300 rounded-lg text-[11px] font-mono transition cursor-pointer"
+                        >
+                          ฿{amt.toLocaleString("th-TH")}
+                        </button>
+                      ))}
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div>
+                      <label className="block text-slate-300 font-semibold mb-1.5 flex items-center justify-between">
+                        <span>จำนวนเงินที่ต้องการบวกเพิ่ม หรือหักออก (ติดลบ = หักออก):</span>
+                        <span className="text-[10px] text-emerald-400 font-mono">+ / - THB</span>
+                      </label>
+                      <div className="relative">
+                        <input
+                          type="number"
+                          step="any"
+                          required
+                          value={editDeltaInput}
+                          onChange={(e) => setEditDeltaInput(e.target.value)}
+                          placeholder="เช่น 500 เพื่อเพิ่ม หรือ -300 เพื่อหักออก"
+                          className="w-full pl-8 pr-4 py-3 bg-slate-900 border border-slate-700 rounded-xl text-base font-mono font-bold focus:outline-none focus:border-emerald-500 text-slate-100 transition shadow-inner"
+                        />
+                        <DollarSign className="w-4 h-4 text-slate-400 absolute left-2.5 top-3.5" />
+                      </div>
+                    </div>
+
+                    {/* Quick Delta Chips */}
+                    <div className="flex flex-wrap gap-1.5">
+                      <span className="text-[10px] text-slate-400 w-full mb-0.5 font-sans">กดปรับยอดด่วน:</span>
+                      {[-1000, -500, -200, -100, 100, 200, 500, 1000].map((delta) => (
+                        <button
+                          key={delta}
+                          type="button"
+                          onClick={() => {
+                            const cur = isNaN(parsedDelta) ? 0 : parsedDelta;
+                            setEditDeltaInput(String(roundBaht(cur + delta)));
+                          }}
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-mono border transition cursor-pointer ${
+                            delta < 0
+                              ? "bg-rose-500/10 hover:bg-rose-500/20 border-rose-500/30 text-rose-300"
+                              : "bg-emerald-500/10 hover:bg-emerald-500/20 border-emerald-500/30 text-emerald-300"
+                          }`}
+                        >
+                          {delta > 0 ? `+${delta}` : delta}
+                        </button>
+                      ))}
+                    </div>
+                  </>
+                )}
 
                 <div>
                   <label className="block text-slate-300 font-semibold mb-1.5">
@@ -1194,7 +1314,7 @@ export default function Header({
                     type="text"
                     value={editTotalReason}
                     onChange={(e) => setEditTotalReason(e.target.value)}
-                    placeholder="เช่น ปรับยอดยกมากองกลาง, เพิ่มเงินส่วนกลางพิเศษ"
+                    placeholder="เช่น จ่ายค่าสนาม, ปรับยอดเงินสดคงเหลือตอนนี้"
                     className="w-full px-3.5 py-2.5 bg-slate-900 border border-slate-700 rounded-xl text-xs focus:outline-none focus:border-emerald-500 text-slate-100 transition"
                   />
                 </div>
@@ -1209,11 +1329,11 @@ export default function Header({
                   </button>
                   <button
                     type="submit"
-                    disabled={isUpdatingTotal}
+                    disabled={isUpdatingTotal || previewNewTotal < 0}
                     className="px-5 py-2.5 bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-bold rounded-xl text-xs transition cursor-pointer shadow-md flex items-center gap-1.5"
                   >
                     <Check className="w-4 h-4" />
-                    <span>{isUpdatingTotal ? "กำลังบันทึก..." : "บันทึกยอดรวมใหม่"}</span>
+                    <span>{isUpdatingTotal ? "กำลังบันทึก..." : "บันทึกยอดเงินตอนนี้"}</span>
                   </button>
                 </div>
               </form>

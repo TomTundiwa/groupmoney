@@ -1,9 +1,17 @@
 import express from "express";
 import path from "path";
+import multer from "multer";
 import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 import dotenv from "dotenv";
 import heicConvert from "heic-convert";
-import { getBangkokDateString, getBangkokTimeString, normalizeDateString, roundBaht, toAmount } from "./src/lib/carryover";
+import { getBangkokDateString, getBangkokTimeString, roundBaht, toAmount } from "./src/lib/carryover";
+import {
+  normalizeSlipTime,
+  parseSlipText,
+  readSlipWithQrAndOcr,
+  sanitizeBangkokSlipDate,
+  SlipQrOcrOutput,
+} from "./server/slipReaderService";
 
 dotenv.config();
 
@@ -42,7 +50,64 @@ const ai = new GoogleGenAI({
   },
 });
 
-// Server-side API endpoint to parse the uploaded transaction slip on the main server
+// Multer middleware for direct multipart slip uploads (POST /read-slip)
+const uploadSlip = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 8 * 1024 * 1024 }, // 8MB
+});
+
+// Helper to convert HEIC/HEIF buffer to JPEG buffer
+async function convertHeicIfNeeded(buffer: Buffer, mimeType: string): Promise<{ buffer: Buffer; mimeType: string }> {
+  const lower = (mimeType || "").toLowerCase();
+  if (lower.includes("heic") || lower.includes("heif")) {
+    try {
+      console.log("HEIC/HEIF format detected. Converting to JPEG server-side...");
+      const convertFn = typeof heicConvert === "function"
+        ? heicConvert
+        : (heicConvert as any).default || heicConvert;
+      const outputBuffer = await convertFn({
+        buffer,
+        format: "JPEG",
+        quality: 0.85,
+      });
+      console.log("HEIC/HEIF converted to JPEG successfully.");
+      return { buffer: Buffer.from(outputBuffer), mimeType: "image/jpeg" };
+    } catch (convErr: any) {
+      console.error("Error during server-side HEIC conversion:", convErr);
+    }
+  }
+  return { buffer, mimeType };
+}
+
+// Standalone multipart endpoint compatible with user's QR + OCR slip reader script
+app.post("/read-slip", uploadSlip.single("slip"), async (req, res) => {
+  if (!req.file) {
+    return res.status(400).json({ ok: false, error: 'กรุณาอัปโหลดไฟล์ในฟิลด์ชื่อ "slip"' });
+  }
+  try {
+    const converted = await convertHeicIfNeeded(req.file.buffer, req.file.mimetype || "image/jpeg");
+    const result = await readSlipWithQrAndOcr(converted.buffer);
+    return res.json({
+      ok: true,
+      qrPayload: result.qrPayload,
+      amount: result.amount,
+      ref: result.ref,
+      date: result.date,
+      dateISO: result.dateISO,
+      time: result.time,
+      bank: result.bank,
+      senderName: result.senderName,
+      isSuccess: result.isSuccess,
+      confidence: result.confidence,
+      rawText: result.rawText,
+    });
+  } catch (err: any) {
+    console.error("[/read-slip] Error:", err);
+    return res.status(500).json({ ok: false, error: err?.message || "Failed to read slip" });
+  }
+});
+
+// Server-side API endpoint to parse the uploaded transaction slip on the main server (QR + OCR Script + Gemini AI hybrid)
 app.post("/api/parse-slip", async (req, res) => {
   try {
     const { imageBase64, mimeType } = req.body;
@@ -54,85 +119,108 @@ app.post("/api/parse-slip", async (req, res) => {
       });
     }
 
+    const base64Data = imageBase64.includes(",") ? imageBase64.split(",")[1] : imageBase64;
+    const rawBuffer = Buffer.from(base64Data, "base64");
+    const { buffer: finalBuffer, mimeType: finalMimeType } = await convertHeicIfNeeded(rawBuffer, mimeType);
+    const finalBase64Data = finalBuffer.toString("base64");
+
+    const isTextSlip = finalMimeType.startsWith("text/") || finalMimeType === "application/csv";
+    const isPdfSlip = finalMimeType === "application/pdf";
+
+    // Step 1: Run the user's QR (Jimp + jsQR) + OCR (Tesseract tha+eng) script first
+    let qrOcrResult: SlipQrOcrOutput | null = null;
+    if (isTextSlip) {
+      const rawText = finalBuffer.toString("utf8");
+      const textParsed = parseSlipText(rawText, null);
+      qrOcrResult = {
+        ...textParsed,
+        qrPayload: null,
+        qrMeta: { bankCode: null, bankName: null, ref: null, countryCode: null },
+        confidence: 100,
+        rawText,
+      };
+    } else if (!isPdfSlip) {
+      try {
+        console.log("[SLIP PARSER] Running QR (jsQR) + OCR (Tesseract tha+eng) script...");
+        qrOcrResult = await readSlipWithQrAndOcr(finalBuffer);
+        console.log("[SLIP PARSER] QR + OCR script result:", {
+          hasQR: Boolean(qrOcrResult.qrPayload),
+          amount: qrOcrResult.amount,
+          ref: qrOcrResult.ref,
+          date: qrOcrResult.date,
+          dateISO: qrOcrResult.dateISO,
+          time: qrOcrResult.time,
+          bank: qrOcrResult.bank,
+          senderName: qrOcrResult.senderName,
+          confidence: qrOcrResult.confidence,
+        });
+      } catch (ocrErr: any) {
+        console.warn("[SLIP PARSER] QR + OCR pipeline error:", ocrErr?.message || ocrErr);
+      }
+    }
+
+    const ocrHasCompleteData = Boolean(
+      qrOcrResult &&
+      qrOcrResult.amount &&
+      qrOcrResult.amount > 0 &&
+      qrOcrResult.senderName &&
+      qrOcrResult.senderName.length >= 2 &&
+      qrOcrResult.dateISO
+    );
+
+    const ocrHasUsableData = Boolean(
+      qrOcrResult &&
+      ((qrOcrResult.amount && qrOcrResult.amount > 0) || qrOcrResult.qrPayload || qrOcrResult.senderName || qrOcrResult.ref)
+    );
+
+    // If QR + OCR script already extracted everything cleanly, return directly without extra latency
+    if (ocrHasCompleteData && qrOcrResult) {
+      const scriptOnlyResult = {
+        senderName: qrOcrResult.senderName!,
+        amount: roundBaht(qrOcrResult.amount!),
+        date: sanitizeBangkokSlipDate(qrOcrResult.dateISO || qrOcrResult.date),
+        time: normalizeSlipTime(qrOcrResult.time),
+        bank: qrOcrResult.bank || "ธนาคาร",
+        isSuccess: qrOcrResult.isSuccess,
+        method: qrOcrResult.qrPayload ? "QR + OCR (Script)" : "OCR (Tesseract Script)",
+        ...(qrOcrResult.ref ? { ref: qrOcrResult.ref } : {}),
+        ...(qrOcrResult.qrPayload ? { qrPayload: qrOcrResult.qrPayload } : {}),
+        ...(qrOcrResult.confidence > 0 ? { confidence: qrOcrResult.confidence } : {}),
+      };
+      console.log("[SLIP PARSER] Returned directly from QR + OCR Script:", scriptOnlyResult);
+      return res.json({ success: true, data: scriptOnlyResult });
+    }
+
+    // Step 2: If Gemini API Key is not configured, still succeed if QR+OCR found usable data
     if (!process.env.GEMINI_API_KEY) {
+      if (ocrHasUsableData && qrOcrResult) {
+        const fallbackScriptResult = {
+          senderName: qrOcrResult.senderName || "ไม่ระบุชื่อผู้โอน",
+          amount: roundBaht(qrOcrResult.amount || 0),
+          date: sanitizeBangkokSlipDate(qrOcrResult.dateISO || qrOcrResult.date),
+          time: normalizeSlipTime(qrOcrResult.time),
+          bank: qrOcrResult.bank || "ธนาคาร",
+          isSuccess: qrOcrResult.isSuccess,
+          method: qrOcrResult.qrPayload ? "QR + OCR (Script)" : "OCR (Tesseract Script)",
+          ...(qrOcrResult.ref ? { ref: qrOcrResult.ref } : {}),
+          ...(qrOcrResult.qrPayload ? { qrPayload: qrOcrResult.qrPayload } : {}),
+          ...(qrOcrResult.confidence > 0 ? { confidence: qrOcrResult.confidence } : {}),
+        };
+        return res.json({ success: true, data: fallbackScriptResult });
+      }
       return res.status(500).json({
         success: false,
-        error: "ยังไม่ได้ตั้งค่า GEMINI_API_KEY บนเซิร์ฟเวอร์หลัก กรุณาตรวจสอบใน Settings > Secrets",
+        error: "ไม่สามารถอ่านข้อมูลหลักจากสลิปได้และยังไม่ได้ตั้งค่า GEMINI_API_KEY บนเซิร์ฟเวอร์หลัก",
       });
     }
 
-    // Clean base64 string robustly for any media type (images, PDFs, etc.)
-    const base64Data = imageBase64.includes(",") ? imageBase64.split(",")[1] : imageBase64;
+    // Step 3: Use Gemini AI to fill missing senderName/amount/bank details and merge with QR + OCR metadata
+    const ocrHintBlock = qrOcrResult
+      ? `\nPre-extracted QR/OCR signals from slip script (verify against image):\n- QR Detected: ${qrOcrResult.qrPayload ? "YES" : "NO"}\n- OCR Amount: ${qrOcrResult.amount ?? "unknown"}\n- QR/OCR Bank: ${qrOcrResult.bank ?? "unknown"}\n- QR/OCR Ref: ${qrOcrResult.ref ?? "unknown"}\n- OCR Date/Time: ${qrOcrResult.date ?? ""} ${qrOcrResult.time ?? ""}\n`
+      : "";
 
-    let finalMimeType = mimeType;
-    let finalBase64Data = base64Data;
-
-    if (
-      mimeType === "image/heic" ||
-      mimeType === "image/heif" ||
-      mimeType.includes("heic") ||
-      mimeType.includes("heif")
-    ) {
-      try {
-        console.log("HEIC/HEIF format detected. Converting to JPEG server-side...");
-        const inputBuffer = Buffer.from(base64Data, "base64");
-        const convertFn = typeof heicConvert === "function"
-          ? heicConvert
-          : (heicConvert as any).default || heicConvert;
-        const outputBuffer = await convertFn({
-          buffer: inputBuffer,
-          format: "JPEG",
-          quality: 0.8,
-        });
-        finalBase64Data = Buffer.from(outputBuffer).toString("base64");
-        finalMimeType = "image/jpeg";
-        console.log("HEIC/HEIF converted to JPEG successfully.");
-      } catch (convErr: any) {
-        console.error("Error during server-side HEIC conversion:", convErr);
-      }
-    }
-
-    // Sanitize OCR/API slip dates against multi-year misreads (e.g. 2022/2023) or impossible dates
-    const sanitizeSlipDate = (rawDate?: string): string => {
-      const todayBkk = getBangkokDateString();
-      const norm = normalizeDateString(rawDate);
-      if (!norm) return todayBkk;
-
-      const parts = norm.split("-").map(Number);
-      if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) {
-        return todayBkk;
-      }
-      const [y, m, d] = parts;
-      const currentYear = parseInt(todayBkk.slice(0, 4), 10);
-
-      if (y < currentYear - 1 || y > currentYear + 1) {
-        console.warn(`[SLIP PARSER] Suspicious OCR year "${norm}" (raw: "${rawDate}"), falling back to ${todayBkk}`);
-        return todayBkk;
-      }
-
-      const parsedUtc = Date.UTC(y, m - 1, d);
-      const check = new Date(parsedUtc);
-      if (
-        check.getUTCFullYear() !== y ||
-        check.getUTCMonth() !== m - 1 ||
-        check.getUTCDate() !== d
-      ) {
-        return todayBkk;
-      }
-
-      const [ty, tm, td] = todayBkk.split("-").map(Number);
-      const todayUtc = Date.UTC(ty, tm - 1, td);
-      if (parsedUtc > todayUtc + 2 * 24 * 60 * 60 * 1000) {
-        console.warn(`[SLIP PARSER] Future OCR date "${norm}" (raw: "${rawDate}"), falling back to ${todayBkk}`);
-        return todayBkk;
-      }
-
-      return norm;
-    };
-
-    // Structured prompt for bank slip details extraction with extreme accuracy rules
     const prompt = `Analyze this Thai bank transfer slip image and accurately extract the transaction details.
-
+${ocrHintBlock}
 CRITICAL PRIORITIES:
 - SENDER NAME (ชื่อผู้โอน) and AMOUNT (จำนวนเงิน) are the MOST CRITICAL fields. You MUST pay 200% attention to these. Double-check all characters, vowels, and digits.
 
@@ -140,52 +228,22 @@ Follow these strict rules to ensure absolute accuracy:
 1. SENDER NAME (เน้นเป็นพิเศษ):
    - Locate the SENDER's full name (ชื่อผู้โอน / จาก).
    - Look for labels: "ผู้โอน", "จาก", "บัญชีผู้โอน", "โอนโดย", "Transfer From", "From", "Snd:".
-   - Layout Flow: In many modern Thai banking slips (such as K-Plus/K+, SCB Easy, Krungthai NEXT, Bangkok Bank), there might NOT be explicit text labels like "จาก" (From) or "ผู้โอน" (Sender). Instead, they represent the transaction using a vertical or horizontal flow with an arrow (e.g., "↓", "→", "➔").
-   - Arrow Rule: The FIRST block/name before the arrow is the SENDER (จาก). The SECOND block/name after the arrow is the RECIPIENT (ถึง). You MUST extract the SENDER (the first name/block). Do NOT extract the recipient!
-   - Ensure you read every single character (including Thai vowels, tone marks like ่, ้, ๊, ๋, ็, ์, and sub-vowels like ุ, ู, ิ, ี, ึ, ื) with maximum care. Do not drop letters.
-   - Clean any prefixes like "นาย", "นาง", "นางสาว", "น.ส.", "ด.ช.", "ด.ญ.", "MR.", "MRS.", "MS." to obtain the clean display name, but ensure the first and last names (or initials) are fully captured (e.g. "ปกป้อง ส" from "ด.ช. ปกป้อง ส", "สมชาย ดีมาก" from "นาย สมชาย ดีมาก"). If it is a company or store name, extract it clearly.
+   - Arrow Rule: The FIRST block/name before the arrow is the SENDER (จาก). The SECOND block/name after the arrow is the RECIPIENT (ถึง). You MUST extract the SENDER!
+   - Clean prefixes like "นาย", "นาง", "นางสาว", "น.ส.", "ด.ช.", "ด.ญ.", "MR.", "MRS.", "MS." while preserving every character, vowel, and tone mark accurately.
 
 2. AMOUNT (เน้นเป็นพิเศษ):
-   - Locate the main transfer amount (จำนวนเงิน / ยอดโอน). It is usually in a larger font size.
-   - Look for labels: "จำนวนเงิน", "จำนวน", "ยอดโอน", "Amount", "THB", "บาท".
-   - Extract the absolute numeric value. Ignore currency symbols and commas (e.g., "฿150.00", "150.00 บาท", "1,500.00 THB" should be extracted as 150.00 or 1500.00).
-   - Double-check that you do NOT extract the fee ("ค่าธรรมเนียม", "Fee") or the remaining balance. The transfer amount must be the exact successful transferred value.
+   - Locate the main transfer amount (จำนวนเงิน / ยอดโอน). Ignore fee ("ค่าธรรมเนียม", "Fee") or remaining balance.
 
-3. DATE:
-   - Identify the transfer date (e.g., "14 ก.ค. 69" or "14 Jul 2026").
-   - Double-check the year digits carefully (do NOT confuse 69/2569 with 65/2565 or 66/2566). Current Bangkok year is ${getBangkokDateString().slice(0, 4)} (B.E. ${parseInt(getBangkokDateString().slice(0, 4), 10) + 543}).
-   - BE Year Conversion: If the date is in Thai Buddhist Era (B.E. - e.g., "2569", "2568", "2567" or short "69", "68", "67"), convert it to Western Gregorian Era year (Gregorian Year = B.E. Year - 543 or 2000 + (Short B.E. Year - 43)).
-     - B.E. 2569 or 69 -> 2026
-     - B.E. 2568 or 68 -> 2025
-     - B.E. 2567 or 67 -> 2024
-     - B.E. 2570 or 70 -> 2027
-   - Map Thai abbreviated months to standard month numbers:
-     - ม.ค. -> 01, ก.พ. -> 02, มี.ค. -> 03, เม.ย. -> 04, พ.ค. -> 05, มิ.ย. -> 06
-     - ก.ค. -> 07, ส.ค. -> 08, ก.ย. -> 09, ต.ค. -> 10, พ.ย. -> 11, ธ.ค. -> 12
-   - Format the date precisely as YYYY-MM-DD (e.g. "2026-07-14").
+3. DATE & TIME:
+   - Current Bangkok year is ${getBangkokDateString().slice(0, 4)} (B.E. ${parseInt(getBangkokDateString().slice(0, 4), 10) + 543}).
+   - Convert Thai BE year (e.g. 69/2569 -> 2026) to YYYY-MM-DD, and time to HH:MM.
 
-4. TIME:
-   - Identify the transaction time (e.g., "08:59 น.").
-   - Strip any Thai text like "น." or seconds if present.
-   - Format the time precisely as HH:MM (e.g. "08:59").
+4. BANK NAME & TRANSACTION STATUS:
+   - Identify originating bank (KBank, SCB, KTB, BBL, Krungsri, TTB, GSB, PromptPay, UOB).
+   - Set isSuccess to true if transfer succeeded, false if draft/canceled/failed.`;
 
-5. BANK NAME:
-   - Identify the originating bank of the transfer from logos or text (e.g. K+ / KBank / Kasikornbank, SCB, Krungthai/KTB, Bangkok Bank/BBL, Krungsri/BAY, Government Savings Bank/GSB, TMBThanachart/TTB, PromptPay, UOB).
-   - Use standard names or abbreviations (e.g. "KBank", "SCB", "PromptPay", "KTB", "BBL", "Krungsri", "TTB", "GSB").
-
-6. TRANSACTION STATUS:
-   - Check if this is a genuine successful transfer slip.
-   - Look for terms like "สำเร็จ", "โอนเงินสำเร็จ", "ทำรายการสำเร็จ", "บันทึกรายการเรียบร้อย", "Transfer Successful".
-   - Set isSuccess to true if the transaction is successful.
-   - Set isSuccess to false if the slip is a draft, canceled, scheduled transaction, or incomplete.`;
-
-    const isTextSlip = finalMimeType.startsWith("text/") || finalMimeType === "application/csv";
     const parts = isTextSlip
-      ? [
-          {
-            text: `${prompt}\n\nSlip text content:\n${Buffer.from(finalBase64Data, "base64").toString("utf8")}`,
-          },
-        ]
+      ? [{ text: `${prompt}\n\nSlip text content:\n${finalBuffer.toString("utf8")}` }]
       : [
           {
             inlineData: {
@@ -193,9 +251,7 @@ Follow these strict rules to ensure absolute accuracy:
               data: finalBase64Data,
             },
           },
-          {
-            text: prompt,
-          },
+          { text: prompt },
         ];
 
     const responseSchema = {
@@ -203,11 +259,11 @@ Follow these strict rules to ensure absolute accuracy:
       properties: {
         senderName: {
           type: Type.STRING,
-          description: "ชื่อเต็มผู้โอนเงินที่ถูกต้องที่สุด (ภาษาไทย หรือ อังกฤษ) ต้องไม่มีคำนำหน้าชื่อ และต้องพยายามอ่านสระ วรรณยุกต์ให้ครบถ้วน ห้ามสะกดผิด เช่น 'สมชาย ดีมาก' หรือ 'Somchai Deemak'",
+          description: "ชื่อเต็มผู้โอนเงินที่ถูกต้องที่สุด (ภาษาไทย หรือ อังกฤษ) ต้องไม่มีคำนำหน้าชื่อ",
         },
         amount: {
           type: Type.NUMBER,
-          description: "ตัวเลขยอดเงินที่โอนสำเร็จจริงๆ เท่านั้น (ห้ามรวมค่าธรรมเนียม) เป็นเลขทศนิยม เช่น 250.00",
+          description: "ตัวเลขยอดเงินที่โอนสำเร็จจริงๆ เท่านั้น (ห้ามรวมค่าธรรมเนียม)",
         },
         date: {
           type: Type.STRING,
@@ -261,7 +317,6 @@ Follow these strict rules to ensure absolute accuracy:
       );
     };
 
-    // 1. Try structured JSON schema with primary & fallback models on the main server
     for (const modelName of modelsToTry) {
       try {
         console.log(`[SLIP PARSER] Main server analyzing slip with ${modelName} (schema)...`);
@@ -285,9 +340,7 @@ Follow these strict rules to ensure absolute accuracy:
       }
     }
 
-    // 2. Fallback to raw JSON generation without schema if schema-based calls failed (and not an auth error)
     if (!response && !isFatalAuthError(lastError)) {
-      console.warn("[SLIP PARSER] Retrying without responseSchema on main server...");
       for (const modelName of modelsToTry) {
         try {
           console.log(`[SLIP PARSER] Main server analyzing slip with ${modelName} (raw JSON)...`);
@@ -311,7 +364,25 @@ Follow these strict rules to ensure absolute accuracy:
       }
     }
 
+    // If Gemini failed or timed out, seamlessly fall back to whatever QR + OCR extracted
     if (!response) {
+      if (ocrHasUsableData && qrOcrResult) {
+        const fallbackResult = {
+          senderName: qrOcrResult.senderName || "ไม่ระบุชื่อผู้โอน",
+          amount: roundBaht(qrOcrResult.amount || 0),
+          date: sanitizeBangkokSlipDate(qrOcrResult.dateISO || qrOcrResult.date),
+          time: normalizeSlipTime(qrOcrResult.time),
+          bank: qrOcrResult.bank || "ธนาคาร",
+          isSuccess: qrOcrResult.isSuccess,
+          method: qrOcrResult.qrPayload ? "QR + OCR (Script)" : "OCR (Tesseract Script)",
+          ...(qrOcrResult.ref ? { ref: qrOcrResult.ref } : {}),
+          ...(qrOcrResult.qrPayload ? { qrPayload: qrOcrResult.qrPayload } : {}),
+          ...(qrOcrResult.confidence > 0 ? { confidence: qrOcrResult.confidence } : {}),
+        };
+        console.warn("[SLIP PARSER] Gemini unavailable; returning QR + OCR script result:", fallbackResult);
+        return res.json({ success: true, data: fallbackResult });
+      }
+
       const errStr = typeof lastError === "string" ? lastError : (lastError?.message || JSON.stringify(lastError || ""));
       if (isFatalAuthError(lastError)) {
         throw new Error("GEMINI_API_KEY ไม่ถูกต้องหรือไม่มีสิทธิ์ใช้งาน กรุณาตรวจสอบคีย์ใน Settings > Secrets");
@@ -332,20 +403,14 @@ Follow these strict rules to ensure absolute accuracy:
     }
 
     console.log(`[SLIP PARSER] Successfully parsed slip using model: ${succeededModel}`);
-    console.log("[SLIP PARSER] Raw model output:", resultText);
 
-    // 3. Robust JSON Extraction helper to clean markdown backticks or messy text
     const parseStructuredData = (text: string): any => {
       let cleaned = text.trim();
-      
-      // Remove Markdown block code formatting (```json ... ```)
       const jsonBlockRegex = /```(?:json)?\s*([\s\S]*?)\s*```/i;
       const match = cleaned.match(jsonBlockRegex);
       if (match && match[1]) {
         cleaned = match[1].trim();
       }
-
-      // Snip text to only contain { ... } in case the model added extra commentary
       const startIdx = cleaned.indexOf("{");
       const endIdx = cleaned.lastIndexOf("}");
       if (startIdx !== -1 && endIdx !== -1 && endIdx > startIdx) {
@@ -355,8 +420,6 @@ Follow these strict rules to ensure absolute accuracy:
       try {
         return JSON.parse(cleaned);
       } catch (jsonErr) {
-        console.warn("[SLIP PARSER] JSON.parse failed. Trying manual Regex extraction fallback...");
-        // Extreme Regex manual extraction fallback
         const senderNameMatch = text.match(/"senderName"\s*:\s*"([^"]+)"/i);
         const amountMatch = text.match(/"amount"\s*:\s*"?([0-9,]+(?:\.[0-9]+)?)"?/i);
         const dateMatch = text.match(/"date"\s*:\s*"([^"]+)"/i);
@@ -380,46 +443,34 @@ Follow these strict rules to ensure absolute accuracy:
 
     const rawParsed = parseStructuredData(resultText);
 
-    // 4. Strict Server-Side Data Normalization and Sanitization
-    const normalizeParsedData = (data: any): any => {
-      let senderName = data.senderName || "";
-      // Strip any accidental Thai prefixes that escaped the prompt instructions
-      senderName = senderName.replace(/^(นาย|นาง|นางสาว|น\.ส\.|ด\.ช\.|ด\.ญ\.|mr\.|ms\.|mrs\.)\s*/i, "").trim();
+    // Merge QR + OCR script outputs with Gemini extraction
+    let senderName = (rawParsed.senderName || qrOcrResult?.senderName || "").trim();
+    senderName = senderName.replace(/^(นาย|นาง|นางสาว|น\.ส\.|ด\.ช\.|ด\.ญ\.|mr\.|ms\.|mrs\.)\s*/i, "").trim();
 
-      const amount = roundBaht(toAmount(data.amount));
+    const geminiAmount = roundBaht(toAmount(rawParsed.amount));
+    const finalAmount = geminiAmount > 0 ? geminiAmount : roundBaht(qrOcrResult?.amount || 0);
+    const finalDate = sanitizeBangkokSlipDate(rawParsed.date || qrOcrResult?.dateISO || qrOcrResult?.date);
+    const finalTime = normalizeSlipTime(rawParsed.time || qrOcrResult?.time);
+    const finalBank = qrOcrResult?.qrMeta?.bankName || rawParsed.bank || qrOcrResult?.bank || "ธนาคาร";
 
-      const date = sanitizeSlipDate(data.date);
-
-      let time = (data.time || "").trim();
-      // Ensure time contains only HH:MM (strip seconds or AM/PM/น.)
-      time = time.replace(/\s*(น\.|am|pm)\s*/i, "").trim();
-      if (time.length > 5) {
-        time = time.slice(0, 5);
-      }
-      if (!/^\d{2}:\d{2}$/.test(time)) {
-        time = getBangkokTimeString(); // Safe default to current Bangkok time
-      }
-
-      return {
-        senderName: senderName || "ไม่ระบุชื่อผู้โอน",
-        amount,
-        date,
-        time,
-        bank: data.bank || "ธนาคาร",
-        isSuccess: data.isSuccess !== false, // default to true unless explicitly false
-      };
-    };
-
-    const finalData = normalizeParsedData(rawParsed);
+    const usedQrOcr = Boolean(qrOcrResult && (qrOcrResult.qrPayload || qrOcrResult.amount || qrOcrResult.ref || qrOcrResult.rawText));
     const resultWithMethod = {
-      ...finalData,
-      method: "เซิร์ฟเวอร์หลัก (Gemini AI)"
+      senderName: senderName || "ไม่ระบุชื่อผู้โอน",
+      amount: finalAmount,
+      date: finalDate,
+      time: finalTime,
+      bank: finalBank,
+      isSuccess: rawParsed.isSuccess !== false,
+      method: usedQrOcr ? "QR + OCR + Gemini AI" : "เซิร์ฟเวอร์หลัก (Gemini AI)",
+      ...(qrOcrResult?.ref ? { ref: qrOcrResult.ref } : {}),
+      ...(qrOcrResult?.qrPayload ? { qrPayload: qrOcrResult.qrPayload } : {}),
+      ...(qrOcrResult && qrOcrResult.confidence > 0 ? { confidence: qrOcrResult.confidence } : {}),
     };
-    console.log("[SLIP PARSER] Normalized and Sanitized result:", resultWithMethod);
+    console.log("[SLIP PARSER] Hybrid Normalized Result:", resultWithMethod);
 
     return res.json({ success: true, data: resultWithMethod });
   } catch (error: any) {
-    console.error("Error parsing slip with Gemini:", error);
+    console.error("Error parsing slip:", error);
     return res.status(500).json({
       success: false,
       error: error.message || "Failed to process slip image.",
