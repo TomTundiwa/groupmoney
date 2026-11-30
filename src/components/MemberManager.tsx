@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { LateFeeMode, LateFeeUnit, Member, Transaction } from "../types";
+import { GroupRuleSnapshot, LateFeeMode, LateFeeUnit, Member, Transaction } from "../types";
 import { Users, Plus, Search, ChevronRight, UserCheck, AlertTriangle, Sparkles, Trash2, Lock, Edit2, Check, X, Calendar, Clock, Landmark, CreditCard, Info, Award, ArrowRightLeft, Coins, History, FileImage, BellRing, ShieldAlert, LayoutGrid, List, AppWindow } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import { calculateMemberCarryover, formatLateFeeRuleText, MemberCarryoverResult, roundBaht, toAmount } from "../lib/carryover";
@@ -13,7 +13,9 @@ interface MemberManagerProps {
   lateFeeMode?: LateFeeMode;
   lateFeeIncrement?: number;
   lateFeeUnit?: LateFeeUnit;
+  lateFeeIncrementUnit?: LateFeeUnit;
   lateFeeEffectiveFrom?: string;
+  ruleHistory?: GroupRuleSnapshot[];
   lateFeeNote?: string;
   groupCreatedAt: string;
   onAddMember: (name: string, nickname: string) => void;
@@ -49,7 +51,9 @@ export default function MemberManager({
   lateFeeMode = "flat",
   lateFeeIncrement = 0,
   lateFeeUnit = "week",
+  lateFeeIncrementUnit,
   lateFeeEffectiveFrom,
+  ruleHistory,
   lateFeeNote = "",
   groupCreatedAt,
   onAddMember,
@@ -153,12 +157,16 @@ export default function MemberManager({
     setShowAddForm(false);
   };
 
+  const effectiveIncrementUnit: LateFeeUnit =
+    lateFeeIncrementUnit === "day" || lateFeeIncrementUnit === "week" ? lateFeeIncrementUnit : lateFeeUnit;
   const feeUnitLabel = lateFeeUnit === "day" ? "วัน" : "สัปดาห์";
   const lateFeeOptions = {
     mode: lateFeeMode,
     increment: lateFeeIncrement,
     unit: lateFeeUnit,
+    incrementUnit: effectiveIncrementUnit,
     effectiveFrom: lateFeeEffectiveFrom,
+    ruleHistory,
   };
 
   // Compute payment statistics for each member with weekly rollover/carryover
@@ -332,7 +340,15 @@ export default function MemberManager({
             <span>
               {formatLateFeeRuleText(lateFeePerWeek, lateFeeOptions)}
               <span className="text-slate-400 ml-1.5">
-                ({lateFeeUnit === "day" ? "เริ่มคิดรายวันหลังเลยวันจันทร์ 00:00 น. จนกว่าจะโอนครบ" : "ตัดรอบคิดค่าปรับทุกวันจันทร์ 00:00 น."})
+                (
+                {lateFeeMode === "progressive" && lateFeeUnit !== effectiveIncrementUnit
+                  ? lateFeeUnit === "week"
+                    ? "รอบแรกคิดรายสัปดาห์ จากนั้นคูณรายวันจนกว่าจะโอนครบ"
+                    : "รอบแรกคิดรายวัน จากนั้นคูณรายสัปดาห์ทุกจันทร์ 00:00 น."
+                  : lateFeeUnit === "day"
+                  ? "เริ่มคิดรายวันหลังเลยวันจันทร์ 00:00 น. จนกว่าจะโอนครบ"
+                  : "ตัดรอบคิดค่าปรับทุกวันจันทร์ 00:00 น."}
+                )
               </span>
             </span>
           </div>

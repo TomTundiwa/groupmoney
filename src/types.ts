@@ -8,6 +8,7 @@ export interface GroupRuleSnapshot {
   lateFeeMode: LateFeeMode;
   lateFeeIncrement: number;
   lateFeeUnit: LateFeeUnit;
+  lateFeeIncrementUnit?: LateFeeUnit;
 }
 
 export interface Group {
@@ -17,7 +18,8 @@ export interface Group {
   lateFeePerWeek?: number; // ค่าปรับจ่ายล่าช้าเริ่มต้น (บาท / รอบ)
   lateFeeMode?: LateFeeMode; // รูปแบบค่าปรับ: flat = คงที่, progressive = บวกเพิ่มเมื่อยังไม่จ่าย
   lateFeeIncrement?: number; // จำนวนเงินที่บวกเพิ่มจากค่าปรับเดิมในรอบถัดไป (บาท)
-  lateFeeUnit?: LateFeeUnit; // หน่วยรอบคิดค่าปรับ: week = รายสัปดาห์, day = รายวัน
+  lateFeeUnit?: LateFeeUnit; // หน่วยรอบแรกของค่าปรับ: week = รายสัปดาห์, day = รายวัน
+  lateFeeIncrementUnit?: LateFeeUnit; // หน่วยรอบคูณไปเรื่อยๆ (progressive): week = รายสัปดาห์, day = รายวัน
   lateFeeEffectiveFrom?: string; // วันที่เริ่มใช้กฎค่าปรับใหม่ (ISO) เพื่อไม่ให้ย้อนหลังไปคูณสัปดาห์เก่า
   ruleHistory?: GroupRuleSnapshot[]; // ประวัติกฎเป้าหมาย/ค่าปรับตามช่วงเวลา เพื่อไม่ให้แก้ไขย้อนหลัง
   lateFeeNote?: string; // เงื่อนไข/คำอธิบายค่าปรับจ่ายช้า

@@ -1,6 +1,6 @@
 import { Client, GatewayIntentBits } from "discord.js";
-import { db } from "../src/lib/firebase";
-import { collection, getDocs, query, where, doc, getDoc, updateDoc, deleteField } from "firebase/firestore";
+import { db } from "./firebaseLite";
+import { collection, getDocs, query, where, doc, getDoc, updateDoc, deleteField } from "firebase/firestore/lite";
 import { calculateMemberCarryover, formatLateFeeRuleText, getGroupLateFeeOptions, getMondayOfDate, parseTxDateTime, roundBaht, toAmount } from "../src/lib/carryover";
 import { Group, Member, Transaction } from "../src/types";
 
@@ -768,8 +768,14 @@ export async function fetchGroupData(groupId: string): Promise<{
     const transactions = txSnap.docs.map((d) => ({ id: d.id, ...d.data() })) as Transaction[];
 
     return { group, members, transactions };
-  } catch (err) {
-    console.error(`[DISCORD] Error fetching group data for ${groupId}:`, err);
+  } catch (err: any) {
+    const code = String(err?.code || "").toLowerCase();
+    const msg = String(err?.message || err || "").toLowerCase();
+    if (code.includes("resource-exhausted") || msg.includes("quota") || msg.includes("resource_exhausted")) {
+      console.warn(`[DISCORD] Firestore quota limit reached while fetching group ${groupId}.`);
+    } else {
+      console.error(`[DISCORD] Error fetching group data for ${groupId}:`, err);
+    }
     return null;
   }
 }
@@ -1123,8 +1129,14 @@ class DiscordBotManager {
           this.disconnectBot(group.id);
         }
       }
-    } catch (err) {
-      console.error("[DISCORD BOT] Error during syncBots:", err);
+    } catch (err: any) {
+      const code = String(err?.code || "").toLowerCase();
+      const msg = String(err?.message || err || "").toLowerCase();
+      if (code.includes("resource-exhausted") || msg.includes("quota") || msg.includes("resource_exhausted")) {
+        console.warn("[DISCORD BOT] Skipping syncBots: Firestore daily read quota reached.");
+      } else {
+        console.error("[DISCORD BOT] Error during syncBots:", err);
+      }
     } finally {
       this.isSyncing = false;
     }

@@ -1,5 +1,5 @@
-import { db } from "../src/lib/firebase";
-import { collection, getDocs, doc, updateDoc } from "firebase/firestore";
+import { db } from "./firebaseLite";
+import { collection, getDocs, doc, updateDoc } from "firebase/firestore/lite";
 import { Group } from "../src/types";
 import { buildCheckEmbed, buildOverdueEmbed, fetchGroupData } from "./discordBotService";
 

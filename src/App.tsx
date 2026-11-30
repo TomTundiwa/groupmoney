@@ -168,6 +168,7 @@ export default function App() {
   const [editLateFeeMode, setEditLateFeeMode] = useState<LateFeeMode>("flat");
   const [editLateFeeIncrement, setEditLateFeeIncrement] = useState<number>(0);
   const [editLateFeeUnit, setEditLateFeeUnit] = useState<LateFeeUnit>("week");
+  const [editLateFeeIncrementUnit, setEditLateFeeIncrementUnit] = useState<LateFeeUnit>("week");
   const [editLateFeeNote, setEditLateFeeNote] = useState("");
   const [editLeaderPasscode, setEditLeaderPasscode] = useState("");
   const [editCoLeadersInput, setEditCoLeadersInput] = useState("");
@@ -847,7 +848,8 @@ export default function App() {
     lateFeeNote: string,
     lateFeeMode: LateFeeMode = "flat",
     lateFeeIncrement: number = 0,
-    lateFeeUnit: LateFeeUnit = "week"
+    lateFeeUnit: LateFeeUnit = "week",
+    lateFeeIncrementUnit?: LateFeeUnit
   ) => {
     if (!activeGroupId) return;
     if (!isLeader) {
@@ -858,19 +860,14 @@ export default function App() {
       const existingGroup = groups.find((g) => g.id === activeGroupId);
       const safeLateFee = Math.max(0, roundBaht(toAmount(lateFeePerWeek)));
       const safeIncrement = lateFeeMode === "progressive" ? Math.max(0, roundBaht(toAmount(lateFeeIncrement))) : 0;
+      const safeIncrementUnit: LateFeeUnit =
+        lateFeeMode === "progressive" && (lateFeeIncrementUnit === "day" || lateFeeIncrementUnit === "week")
+          ? lateFeeIncrementUnit
+          : lateFeeUnit;
       const isSpecialRule = lateFeeMode === "progressive" || lateFeeUnit === "day";
-      const ruleChanged =
-        existingGroup &&
-        (existingGroup.lateFeeMode !== lateFeeMode ||
-          existingGroup.lateFeeUnit !== lateFeeUnit ||
-          (existingGroup.lateFeeIncrement || 0) !== safeIncrement);
-
       const nowIso = new Date().toISOString();
-      const lateFeeEffectiveFrom = isSpecialRule
-        ? (ruleChanged || !existingGroup?.lateFeeEffectiveFrom ? nowIso : existingGroup.lateFeeEffectiveFrom)
-        : deleteField();
 
-      const { ruleHistory } = buildUpdatedRuleHistory(
+      const { ruleHistory, financialRuleChanged } = buildUpdatedRuleHistory(
         existingGroup,
         {
           targetAmountPerMember: existingGroup?.targetAmountPerMember ?? 200,
@@ -878,15 +875,21 @@ export default function App() {
           lateFeeMode,
           lateFeeIncrement: safeIncrement,
           lateFeeUnit,
+          lateFeeIncrementUnit: safeIncrementUnit,
         },
         nowIso
       );
+
+      const lateFeeEffectiveFrom = isSpecialRule
+        ? (financialRuleChanged || !existingGroup?.lateFeeEffectiveFrom ? nowIso : existingGroup.lateFeeEffectiveFrom)
+        : deleteField();
 
       await updateDoc(doc(db, "groups", activeGroupId), {
         lateFeePerWeek: safeLateFee,
         lateFeeMode,
         lateFeeIncrement: safeIncrement,
         lateFeeUnit,
+        lateFeeIncrementUnit: safeIncrementUnit,
         lateFeeEffectiveFrom,
         ruleHistory,
         lateFeeNote,
@@ -1538,18 +1541,12 @@ export default function App() {
       const safeLateFeePerWeek = Math.max(0, roundBaht(toAmount(editLateFeePerWeek)));
       const nextIncrement =
         editLateFeeMode === "progressive" ? Math.max(0, roundBaht(toAmount(editLateFeeIncrement))) : 0;
+      const nextIncrementUnit: LateFeeUnit =
+        editLateFeeMode === "progressive" ? editLateFeeIncrementUnit : editLateFeeUnit;
       const isSpecialRule = editLateFeeMode === "progressive" || editLateFeeUnit === "day";
-      const prevMode = existingGroup?.lateFeeMode || "flat";
-      const prevUnit = existingGroup?.lateFeeUnit || "week";
-      const prevIncrement = existingGroup?.lateFeeIncrement || 0;
-      const ruleChanged =
-        prevMode !== editLateFeeMode || prevUnit !== editLateFeeUnit || prevIncrement !== nextIncrement;
       const nowIso = new Date().toISOString();
-      const nextEffectiveFrom = isSpecialRule
-        ? (ruleChanged || !existingGroup?.lateFeeEffectiveFrom ? nowIso : existingGroup.lateFeeEffectiveFrom)
-        : deleteField();
 
-      const { ruleHistory } = buildUpdatedRuleHistory(
+      const { ruleHistory, financialRuleChanged } = buildUpdatedRuleHistory(
         existingGroup,
         {
           targetAmountPerMember: safeTargetAmount,
@@ -1557,9 +1554,14 @@ export default function App() {
           lateFeeMode: editLateFeeMode,
           lateFeeIncrement: nextIncrement,
           lateFeeUnit: editLateFeeUnit,
+          lateFeeIncrementUnit: nextIncrementUnit,
         },
         nowIso
       );
+
+      const nextEffectiveFrom = isSpecialRule
+        ? (financialRuleChanged || !existingGroup?.lateFeeEffectiveFrom ? nowIso : existingGroup.lateFeeEffectiveFrom)
+        : deleteField();
 
       const groupRef = doc(db, "groups", activeGroupId);
       await setDoc(
@@ -1571,6 +1573,7 @@ export default function App() {
           lateFeeMode: editLateFeeMode,
           lateFeeIncrement: nextIncrement,
           lateFeeUnit: editLateFeeUnit,
+          lateFeeIncrementUnit: nextIncrementUnit,
           lateFeeEffectiveFrom: nextEffectiveFrom,
           ruleHistory,
           lateFeeNote: editLateFeeNote.trim(),
@@ -1989,10 +1992,16 @@ export default function App() {
     if (!group) return;
     setEditGroupName(group.name);
     setEditTargetAmount(group.targetAmountPerMember);
+    const initialFirstUnit: LateFeeUnit = group.lateFeeUnit === "day" ? "day" : "week";
+    const initialIncrementUnit: LateFeeUnit =
+      group.lateFeeIncrementUnit === "day" || group.lateFeeIncrementUnit === "week"
+        ? group.lateFeeIncrementUnit
+        : initialFirstUnit;
     setEditLateFeePerWeek(group.lateFeePerWeek || 0);
     setEditLateFeeMode(group.lateFeeMode === "progressive" ? "progressive" : "flat");
     setEditLateFeeIncrement(group.lateFeeIncrement || 0);
-    setEditLateFeeUnit(group.lateFeeUnit === "day" ? "day" : "week");
+    setEditLateFeeUnit(initialFirstUnit);
+    setEditLateFeeIncrementUnit(initialIncrementUnit);
     setEditLateFeeNote(group.lateFeeNote || "");
     setEditGroupDesc(group.description || "");
     setEditGroupPasscode(group.passcode || "");
@@ -2438,7 +2447,9 @@ export default function App() {
                   lateFeeMode={activeGroup.lateFeeMode || "flat"}
                   lateFeeIncrement={activeGroup.lateFeeIncrement || 0}
                   lateFeeUnit={activeGroup.lateFeeUnit || "week"}
+                  lateFeeIncrementUnit={activeGroup.lateFeeIncrementUnit || activeGroup.lateFeeUnit || "week"}
                   lateFeeEffectiveFrom={activeGroup.lateFeeEffectiveFrom}
+                  ruleHistory={activeGroup.ruleHistory}
                   lateFeeNote={activeGroup.lateFeeNote || ""}
                   groupCreatedAt={activeGroup.createdAt}
                   onAddMember={handleAddMember}
@@ -3013,7 +3024,7 @@ export default function App() {
                         <span>2. ตั้งค่าปรับจ่ายล่าช้า</span>
                       </h4>
 
-                      {/* Mode Selector: คงที่ vs ขั้นบันได */}
+                      {/* Mode Selector: คงที่ vs คูณไปเรื่อยๆ (2 รอบ) */}
                       <div className="space-y-1.5">
                         <label className="block text-xs font-semibold text-slate-300">
                           รูปแบบการคิดค่าปรับ
@@ -3047,52 +3058,118 @@ export default function App() {
                             }`}
                           >
                             <div className="text-xs font-bold flex items-center justify-between">
-                              <span>ปรับขั้นบันได (บวกเพิ่มเมื่อค้างต่อ)</span>
+                              <span>ปรับคูณไปเรื่อยๆ (เลือกได้ 2 รอบ)</span>
                               {editLateFeeMode === "progressive" && <Check className="w-3.5 h-3.5 text-amber-400" />}
                             </div>
                             <p className="text-[10px] text-slate-400 mt-0.5">
-                              รอบแรกปรับเท่านี้ ยังไม่จ่ายบวกเพิ่มจากเก่าไปเรื่อยๆ
+                              กำหนดรอบแรก (อาทิตย์/วัน) และรอบคูณเพิ่ม (อาทิตย์/วัน) แยกกันได้
                             </p>
                           </button>
                         </div>
                       </div>
 
-                      {/* Unit Selector: รายสัปดาห์ vs รายวัน */}
-                      <div className="space-y-1.5">
-                        <label className="block text-xs font-semibold text-slate-300">
-                          ระยะเวลาคิดค่าปรับ
-                        </label>
-                        <div className="grid grid-cols-2 gap-2">
-                          <button
-                            type="button"
-                            onClick={() => setEditLateFeeUnit("week")}
-                            className={`py-2 px-3 rounded-xl border text-xs font-semibold transition cursor-pointer flex items-center justify-center gap-1.5 ${
-                              editLateFeeUnit === "week"
-                                ? "bg-slate-800 border-amber-400/60 text-amber-300 shadow-sm"
-                                : "bg-slate-900/70 border-slate-800 text-slate-400 hover:border-slate-700 hover:text-slate-200"
-                            }`}
-                          >
-                            <span>รายสัปดาห์ (ทุกจันทร์)</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setEditLateFeeUnit("day")}
-                            className={`py-2 px-3 rounded-xl border text-xs font-semibold transition cursor-pointer flex items-center justify-center gap-1.5 ${
-                              editLateFeeUnit === "day"
-                                ? "bg-slate-800 border-amber-400/60 text-amber-300 shadow-sm"
-                                : "bg-slate-900/70 border-slate-800 text-slate-400 hover:border-slate-700 hover:text-slate-200"
-                            }`}
-                          >
-                            <span>รายวัน (ทุกวันที่ยังค้าง)</span>
-                          </button>
-                        </div>
-                      </div>
+                      {editLateFeeMode === "progressive" ? (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-3 bg-slate-900/60 border border-amber-500/20 rounded-xl">
+                          {/* รอบที่ 1: รอบแรกจะปรับเป็นอาทิตย์หรือวัน */}
+                          <div className="space-y-1.5">
+                            <label className="block text-xs font-semibold text-slate-200">
+                              1. รอบแรกจะปรับเป็น
+                            </label>
+                            <div className="grid grid-cols-2 gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => setEditLateFeeUnit("week")}
+                                className={`py-2 px-2.5 rounded-xl border text-xs font-semibold transition cursor-pointer ${
+                                  editLateFeeUnit === "week"
+                                    ? "bg-amber-500/20 border-amber-400/70 text-amber-200 shadow-sm"
+                                    : "bg-slate-950/70 border-slate-800 text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                                }`}
+                              >
+                                รายสัปดาห์ (อาทิตย์)
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setEditLateFeeUnit("day")}
+                                className={`py-2 px-2.5 rounded-xl border text-xs font-semibold transition cursor-pointer ${
+                                  editLateFeeUnit === "day"
+                                    ? "bg-amber-500/20 border-amber-400/70 text-amber-200 shadow-sm"
+                                    : "bg-slate-950/70 border-slate-800 text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                                }`}
+                              >
+                                รายวัน (วัน)
+                              </button>
+                            </div>
+                          </div>
 
-                      <div className={`grid grid-cols-1 ${editLateFeeMode === "progressive" ? "sm:grid-cols-2" : "sm:grid-cols-2"} gap-3`}>
+                          {/* รอบที่ 2: คูณไปเรื่อยๆ จะเป็นวันหรืออาทิตย์ */}
+                          <div className="space-y-1.5">
+                            <label className="block text-xs font-semibold text-amber-300">
+                              2. คูณไปเรื่อยๆ จะเป็น
+                            </label>
+                            <div className="grid grid-cols-2 gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => setEditLateFeeIncrementUnit("day")}
+                                className={`py-2 px-2.5 rounded-xl border text-xs font-semibold transition cursor-pointer ${
+                                  editLateFeeIncrementUnit === "day"
+                                    ? "bg-rose-500/20 border-rose-400/70 text-rose-200 shadow-sm"
+                                    : "bg-slate-950/70 border-slate-800 text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                                }`}
+                              >
+                                คูณเป็นรายวัน (วัน)
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setEditLateFeeIncrementUnit("week")}
+                                className={`py-2 px-2.5 rounded-xl border text-xs font-semibold transition cursor-pointer ${
+                                  editLateFeeIncrementUnit === "week"
+                                    ? "bg-rose-500/20 border-rose-400/70 text-rose-200 shadow-sm"
+                                    : "bg-slate-950/70 border-slate-800 text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                                }`}
+                              >
+                                คูณเป็นรายสัปดาห์ (อาทิตย์)
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      ) : (
+                        /* Unit Selector for flat mode: รายสัปดาห์ vs รายวัน */
+                        <div className="space-y-1.5">
+                          <label className="block text-xs font-semibold text-slate-300">
+                            ระยะเวลาคิดค่าปรับ
+                          </label>
+                          <div className="grid grid-cols-2 gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setEditLateFeeUnit("week")}
+                              className={`py-2 px-3 rounded-xl border text-xs font-semibold transition cursor-pointer flex items-center justify-center gap-1.5 ${
+                                editLateFeeUnit === "week"
+                                  ? "bg-slate-800 border-amber-400/60 text-amber-300 shadow-sm"
+                                  : "bg-slate-900/70 border-slate-800 text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                              }`}
+                            >
+                              <span>รายสัปดาห์ (ทุกจันทร์)</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setEditLateFeeUnit("day")}
+                              className={`py-2 px-3 rounded-xl border text-xs font-semibold transition cursor-pointer flex items-center justify-center gap-1.5 ${
+                                editLateFeeUnit === "day"
+                                  ? "bg-slate-800 border-amber-400/60 text-amber-300 shadow-sm"
+                                  : "bg-slate-900/70 border-slate-800 text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                              }`}
+                            >
+                              <span>รายวัน (ทุกวันที่ยังค้าง)</span>
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                         <div>
                           <label className="block text-xs font-semibold text-slate-300 mb-1">
                             {editLateFeeMode === "progressive"
-                              ? `⚡ ${editLateFeeUnit === "day" ? "วันแรก" : "อาทิตย์แรก"}ปรับ (บาท)`
+                              ? `⚡ รอบแรกปรับ${editLateFeeUnit === "day" ? "รายวัน" : "รายสัปดาห์"} (บาท)`
                               : `⚡ ค่าปรับล่าช้า (บาท / ${editLateFeeUnit === "day" ? "วัน" : "สัปดาห์"})`}
                           </label>
                           <input
@@ -3109,7 +3186,7 @@ export default function App() {
                         {editLateFeeMode === "progressive" ? (
                           <div>
                             <label className="block text-xs font-semibold text-amber-300 mb-1">
-                              📈 หากยังไม่จ่าย บวกเพิ่มจากเก่า (บาท/{editLateFeeUnit === "day" ? "วัน" : "สัปดาห์"})
+                              📈 คูณเพิ่มจากรอบเก่า (บาท/{editLateFeeIncrementUnit === "day" ? "วัน" : "สัปดาห์"})
                             </label>
                             <input
                               type="number"
@@ -3160,20 +3237,25 @@ export default function App() {
                               mode: editLateFeeMode,
                               increment: editLateFeeIncrement,
                               unit: editLateFeeUnit,
+                              incrementUnit: editLateFeeMode === "progressive" ? editLateFeeIncrementUnit : editLateFeeUnit,
                             })}
                           </span>
                         </p>
                         {(editLateFeePerWeek || 0) > 0 && (
                           <p className="text-[10px] text-slate-400 font-mono tabular-nums">
                             {editLateFeeMode === "progressive"
-                              ? `ตัวอย่างรอบค้าง: ${editLateFeeUnit === "day" ? "วันที่" : "อาทิตย์ที่"} 1 (+฿${editLateFeePerWeek}) → ${editLateFeeUnit === "day" ? "วันที่" : "อาทิตย์ที่"} 2 (+฿${roundBaht(editLateFeePerWeek + editLateFeeIncrement)}) → ${editLateFeeUnit === "day" ? "วันที่" : "อาทิตย์ที่"} 3 (+฿${roundBaht(editLateFeePerWeek + editLateFeeIncrement * 2)})`
+                              ? editLateFeeUnit === editLateFeeIncrementUnit
+                                ? `ตัวอย่างรอบค้าง: ${editLateFeeUnit === "day" ? "วันที่" : "อาทิตย์ที่"} 1 (+฿${editLateFeePerWeek}) → ${editLateFeeUnit === "day" ? "วันที่" : "อาทิตย์ที่"} 2 (+฿${roundBaht(editLateFeePerWeek + editLateFeeIncrement)}) → ${editLateFeeUnit === "day" ? "วันที่" : "อาทิตย์ที่"} 3 (+฿${roundBaht(editLateFeePerWeek + editLateFeeIncrement * 2)})`
+                                : editLateFeeUnit === "week"
+                                ? `ตัวอย่าง: รอบแรกทั้งสัปดาห์ (+฿${editLateFeePerWeek}) → หากยังค้าง รอบคูณรายวัน: วันที่ 1 (+฿${roundBaht(editLateFeePerWeek + editLateFeeIncrement)}) → วันที่ 2 (+฿${roundBaht(editLateFeePerWeek + editLateFeeIncrement * 2)})`
+                                : `ตัวอย่าง: รอบแรกปรับรายวัน (วันละ +฿${editLateFeePerWeek}) → หากยังค้าง รอบคูณรายสัปดาห์: สัปดาห์ที่ 2 (+฿${roundBaht(editLateFeePerWeek + editLateFeeIncrement)}) → สัปดาห์ที่ 3 (+฿${roundBaht(editLateFeePerWeek + editLateFeeIncrement * 2)})`
                               : editLateFeeUnit === "day"
                               ? `ตัวอย่าง: ค้าง 1 วัน +฿${editLateFeePerWeek} • ค้าง 3 วัน +฿${roundBaht(editLateFeePerWeek * 3)} (หยุดคิดทันทีเมื่อโอนครบ)`
                               : "ตัดรอบคิดค่าปรับอัตโนมัติทุกวันจันทร์ เวลา 00:00 น."}
                           </p>
                         )}
                         <p className="text-[10px] text-emerald-300/90 pt-1 border-t border-slate-800/80">
-                          🛡️ ระบบป้องกันยอดย้อนหลัง: การเปลี่ยนเป้าหมายหรือค่าปรับจะ<strong>เริ่มมีผลตั้งแต่รอบปัจจุบันเป็นต้นไป</strong> โดยไม่ไปแก้ยอดค้างของสัปดาห์ก่อนๆ ที่ปิดรอบไปแล้ว
+                          🛡️ ระบบป้องกันการปรับย้อนหลัง: หากเปลี่ยนระบบค่าปรับกลางคัน ยอดเดิมและวัน/สัปดาห์ที่ผ่านไปแล้วจะไม่ถูกปรับย้อนหลัง และระบบค่าปรับใหม่จะเริ่มนับรอบที่ 1 ตั้งแต่รอบถัดไปเป็นต้นไป
                         </p>
                       </div>
                     </div>
