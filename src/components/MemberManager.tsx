@@ -2,7 +2,7 @@ import React, { useState } from "react";
 import { GroupRuleSnapshot, LateFeeMode, LateFeeUnit, Member, Transaction } from "../types";
 import { Users, Plus, Search, ChevronRight, UserCheck, AlertTriangle, Sparkles, Trash2, Lock, Edit2, Check, X, Calendar, Clock, Landmark, CreditCard, Info, Award, ArrowRightLeft, Coins, History, FileImage, BellRing, ShieldAlert, LayoutGrid, List, AppWindow } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
-import { calculateMemberCarryover, formatLateFeeRuleText, MemberCarryoverResult, roundBaht, toAmount } from "../lib/carryover";
+import { calculateMemberCarryover, formatLateFeeDaysText, formatLateFeeRuleText, MemberCarryoverResult, normalizeLateFeeDays, roundBaht, toAmount } from "../lib/carryover";
 import SlipImageViewerModal from "./SlipImageViewerModal";
 
 interface MemberManagerProps {
@@ -14,6 +14,7 @@ interface MemberManagerProps {
   lateFeeIncrement?: number;
   lateFeeUnit?: LateFeeUnit;
   lateFeeIncrementUnit?: LateFeeUnit;
+  lateFeeDays?: number[];
   lateFeeEffectiveFrom?: string;
   ruleHistory?: GroupRuleSnapshot[];
   lateFeeNote?: string;
@@ -52,6 +53,7 @@ export default function MemberManager({
   lateFeeIncrement = 0,
   lateFeeUnit = "week",
   lateFeeIncrementUnit,
+  lateFeeDays,
   lateFeeEffectiveFrom,
   ruleHistory,
   lateFeeNote = "",
@@ -159,12 +161,18 @@ export default function MemberManager({
 
   const effectiveIncrementUnit: LateFeeUnit =
     lateFeeIncrementUnit === "day" || lateFeeIncrementUnit === "week" ? lateFeeIncrementUnit : lateFeeUnit;
+  const effectiveLateFeeDays = normalizeLateFeeDays(
+    lateFeeDays,
+    lateFeeUnit,
+    lateFeeMode === "progressive" ? effectiveIncrementUnit : undefined
+  );
   const feeUnitLabel = lateFeeUnit === "day" ? "วัน" : "สัปดาห์";
   const lateFeeOptions = {
     mode: lateFeeMode,
     increment: lateFeeIncrement,
     unit: lateFeeUnit,
     incrementUnit: effectiveIncrementUnit,
+    lateFeeDays: effectiveLateFeeDays,
     effectiveFrom: lateFeeEffectiveFrom,
     ruleHistory,
   };
@@ -343,11 +351,11 @@ export default function MemberManager({
                 (
                 {lateFeeMode === "progressive" && lateFeeUnit !== effectiveIncrementUnit
                   ? lateFeeUnit === "week"
-                    ? "รอบแรกคิดรายสัปดาห์ จากนั้นคูณรายวันจนกว่าจะโอนครบ"
-                    : "รอบแรกคิดรายวัน จากนั้นคูณรายสัปดาห์ทุกจันทร์ 00:00 น."
+                    ? `รอบแรกปรับ${formatLateFeeDaysText(effectiveLateFeeDays)} จากนั้นสัปดาห์ถัดไปคูณรายวันเริ่ม${formatLateFeeDaysText(effectiveLateFeeDays)}`
+                    : `รอบแรกเริ่มรายวันตั้งแต่${formatLateFeeDaysText(effectiveLateFeeDays)} จากนั้นคูณรายสัปดาห์${formatLateFeeDaysText(effectiveLateFeeDays)}`
                   : lateFeeUnit === "day"
-                  ? "เริ่มคิดรายวันหลังเลยวันจันทร์ 00:00 น. จนกว่าจะโอนครบ"
-                  : "ตัดรอบคิดค่าปรับทุกวันจันทร์ 00:00 น."}
+                  ? `เริ่มปรับรายวันตั้งแต่${formatLateFeeDaysText(effectiveLateFeeDays)} จนกว่าจะโอนครบ`
+                  : `คิดค่าปรับ${formatLateFeeDaysText(effectiveLateFeeDays)} เวลา 00:00 น.`}
                 )
               </span>
             </span>

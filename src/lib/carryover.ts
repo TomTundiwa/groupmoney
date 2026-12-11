@@ -2,11 +2,57 @@ import { Group, GroupRuleSnapshot, LateFeeMode, LateFeeUnit, Transaction } from 
 
 export const BANGKOK_OFFSET_MS = 7 * 60 * 60 * 1000;
 
+export const ALL_WEEKDAYS = [1, 2, 3, 4, 5, 6, 0] as const;
+
+export const THAI_WEEKDAY_LABELS: Record<number, { short: string; full: string }> = {
+  1: { short: "จ.", full: "วันจันทร์" },
+  2: { short: "อ.", full: "วันอังคาร" },
+  3: { short: "พ.", full: "วันพุธ" },
+  4: { short: "พฤ.", full: "วันพฤหัสบดี" },
+  5: { short: "ศ.", full: "วันศุกร์" },
+  6: { short: "ส.", full: "วันเสาร์" },
+  0: { short: "อา.", full: "วันอาทิตย์" },
+};
+
+export function normalizeLateFeeDays(
+  days?: unknown,
+  _fallbackUnit: LateFeeUnit = "week",
+  _fallbackIncrementUnit?: LateFeeUnit
+): number[] {
+  const orderMap = new Map<number, number>(ALL_WEEKDAYS.map((d, idx) => [d, idx]));
+  if (Array.isArray(days)) {
+    const valid = Array.from(
+      new Set(
+        days
+          .map((d) => Number(d))
+          .filter((d) => Number.isInteger(d) && d >= 0 && d <= 6)
+      )
+    );
+    if (valid.length > 0) {
+      valid.sort((a, b) => (orderMap.get(a) ?? 99) - (orderMap.get(b) ?? 99));
+      // Keep single Round-1 start weekday (index 0)
+      return [valid[0]];
+    }
+  }
+  return [1];
+}
+
+export function formatLateFeeDaysText(days?: number[], _fallbackUnit: LateFeeUnit = "week"): string {
+  const startDay = normalizeLateFeeDays(days)[0] ?? 1;
+  return `ทุก${THAI_WEEKDAY_LABELS[startDay]?.full || "วันจันทร์"}`;
+}
+
+export function formatLateFeeDaysShort(days?: number[], _fallbackUnit: LateFeeUnit = "week"): string {
+  const startDay = normalizeLateFeeDays(days)[0] ?? 1;
+  return `ทุก${THAI_WEEKDAY_LABELS[startDay]?.full || "วันจันทร์"}`;
+}
+
 export interface LateFeeOptions {
   mode?: LateFeeMode;
   increment?: number;
   unit?: LateFeeUnit;
   incrementUnit?: LateFeeUnit;
+  lateFeeDays?: number[];
   effectiveFrom?: string;
   ruleHistory?: GroupRuleSnapshot[];
   nowMs?: number;
@@ -15,19 +61,21 @@ export interface LateFeeOptions {
 export function getGroupLateFeeOptions(
   group?: Pick<
     Group,
-    "lateFeeMode" | "lateFeeIncrement" | "lateFeeUnit" | "lateFeeIncrementUnit" | "lateFeeEffectiveFrom" | "ruleHistory"
+    "lateFeeMode" | "lateFeeIncrement" | "lateFeeUnit" | "lateFeeIncrementUnit" | "lateFeeDays" | "lateFeeEffectiveFrom" | "ruleHistory"
   > | null
 ): LateFeeOptions {
+  const mode: LateFeeMode = group?.lateFeeMode === "progressive" ? "progressive" : "flat";
   const unit: LateFeeUnit = group?.lateFeeUnit === "day" ? "day" : "week";
   const incrementUnit: LateFeeUnit =
-    group?.lateFeeIncrementUnit === "day" || group?.lateFeeIncrementUnit === "week"
+    mode === "progressive" && (group?.lateFeeIncrementUnit === "day" || group?.lateFeeIncrementUnit === "week")
       ? group.lateFeeIncrementUnit
       : unit;
   return {
-    mode: group?.lateFeeMode === "progressive" ? "progressive" : "flat",
+    mode,
     increment: Math.max(0, roundBaht(toAmount(group?.lateFeeIncrement ?? 0))),
     unit,
     incrementUnit,
+    lateFeeDays: normalizeLateFeeDays(group?.lateFeeDays, unit, mode === "progressive" ? incrementUnit : undefined),
     effectiveFrom: group?.lateFeeEffectiveFrom,
     ruleHistory: Array.isArray(group?.ruleHistory) ? group.ruleHistory : undefined,
   };
@@ -44,6 +92,7 @@ export function buildUpdatedRuleHistory(
         | "lateFeeIncrement"
         | "lateFeeUnit"
         | "lateFeeIncrementUnit"
+        | "lateFeeDays"
         | "ruleHistory"
       >
     | undefined,
@@ -54,6 +103,7 @@ export function buildUpdatedRuleHistory(
     lateFeeIncrement: number;
     lateFeeUnit: LateFeeUnit;
     lateFeeIncrementUnit?: LateFeeUnit;
+    lateFeeDays?: number[];
   },
   nowIso: string = new Date().toISOString()
 ): { ruleHistory: GroupRuleSnapshot[]; financialRuleChanged: boolean } {
@@ -64,6 +114,11 @@ export function buildUpdatedRuleHistory(
     (nextRuleInput.lateFeeIncrementUnit === "day" || nextRuleInput.lateFeeIncrementUnit === "week")
       ? nextRuleInput.lateFeeIncrementUnit
       : nextUnit;
+  const nextDays = normalizeLateFeeDays(
+    nextRuleInput.lateFeeDays,
+    nextUnit,
+    nextMode === "progressive" ? nextIncrementUnit : undefined
+  );
 
   const nextRule: Omit<GroupRuleSnapshot, "effectiveFrom"> = {
     targetAmountPerMember: Math.max(0, roundBaht(toAmount(nextRuleInput.targetAmountPerMember))),
@@ -75,6 +130,7 @@ export function buildUpdatedRuleHistory(
         : 0,
     lateFeeUnit: nextUnit,
     lateFeeIncrementUnit: nextIncrementUnit,
+    lateFeeDays: nextDays,
   };
 
   if (!existingGroup) {
@@ -91,6 +147,11 @@ export function buildUpdatedRuleHistory(
     (existingGroup.lateFeeIncrementUnit === "day" || existingGroup.lateFeeIncrementUnit === "week")
       ? existingGroup.lateFeeIncrementUnit
       : prevUnit;
+  const prevDays = normalizeLateFeeDays(
+    existingGroup.lateFeeDays,
+    prevUnit,
+    prevMode === "progressive" ? prevIncrementUnit : undefined
+  );
 
   const prevRule: Omit<GroupRuleSnapshot, "effectiveFrom"> = {
     targetAmountPerMember: Math.max(0, roundBaht(toAmount(existingGroup.targetAmountPerMember))),
@@ -102,6 +163,7 @@ export function buildUpdatedRuleHistory(
         : 0,
     lateFeeUnit: prevUnit,
     lateFeeIncrementUnit: prevIncrementUnit,
+    lateFeeDays: prevDays,
   };
 
   const financialRuleChanged =
@@ -110,7 +172,8 @@ export function buildUpdatedRuleHistory(
     prevRule.lateFeeMode !== nextRule.lateFeeMode ||
     prevRule.lateFeeIncrement !== nextRule.lateFeeIncrement ||
     prevRule.lateFeeUnit !== nextRule.lateFeeUnit ||
-    prevRule.lateFeeIncrementUnit !== nextRule.lateFeeIncrementUnit;
+    prevRule.lateFeeIncrementUnit !== nextRule.lateFeeIncrementUnit ||
+    JSON.stringify(prevRule.lateFeeDays) !== JSON.stringify(nextRule.lateFeeDays);
 
   const existingHistory = Array.isArray(existingGroup.ruleHistory) ? existingGroup.ruleHistory : [];
 
@@ -169,6 +232,12 @@ export function formatLateFeeRuleText(baseAmount: number, options?: LateFeeOptio
   const unitLabel = unit === "day" ? "วัน" : "สัปดาห์";
   const incUnitLabel = incrementUnit === "day" ? "วัน" : "สัปดาห์";
   const firstPeriodLabel = unit === "day" ? "วันแรก" : "อาทิตย์แรก";
+  const startDay = normalizeLateFeeDays(options?.lateFeeDays)[0] ?? 1;
+  const dayName = THAI_WEEKDAY_LABELS[startDay]?.full || "วันจันทร์";
+  const startDayTag =
+    unit === "day" || (mode === "progressive" && incrementUnit === "day")
+      ? ` (เริ่มปรับ${dayName})`
+      : ` (ปรับ${dayName})`;
 
   if (mode === "progressive") {
     const step1 = safeBase;
@@ -177,17 +246,17 @@ export function formatLateFeeRuleText(baseAmount: number, options?: LateFeeOptio
 
     if (unit !== incrementUnit) {
       if (unit === "week" && incrementUnit === "day") {
-        return `รอบแรกปรับ ฿${step1.toLocaleString("th-TH")}/สัปดาห์ หากยังไม่จ่ายคูณต่อเป็นรายวัน${increment > 0 ? ` +฿${increment.toLocaleString("th-TH")}/วัน` : ` วันละ ฿${step1.toLocaleString("th-TH")}`} (รอบแรก ฿${step1.toLocaleString("th-TH")} → วันที่ 1: ฿${step2.toLocaleString("th-TH")} → วันที่ 2: ฿${step3.toLocaleString("th-TH")})`;
+        return `รอบแรกปรับ ฿${step1.toLocaleString("th-TH")}/สัปดาห์ (${dayName}) หากยังไม่จ่ายคูณต่อเป็นรายวัน${increment > 0 ? ` +฿${increment.toLocaleString("th-TH")}/วัน` : ` วันละ ฿${step1.toLocaleString("th-TH")}`} (รอบแรก ฿${step1.toLocaleString("th-TH")} → วันที่ 1: ฿${step2.toLocaleString("th-TH")} → วันที่ 2: ฿${step3.toLocaleString("th-TH")})`;
       }
-      return `รอบแรกปรับ ฿${step1.toLocaleString("th-TH")}/วัน หากยังไม่จ่ายคูณต่อเป็นรายสัปดาห์${increment > 0 ? ` +฿${increment.toLocaleString("th-TH")}/สัปดาห์` : ` สัปดาห์ละ ฿${step1.toLocaleString("th-TH")}`} (วันละ ฿${step1.toLocaleString("th-TH")} → อาทิตย์ถัดไป ฿${step2.toLocaleString("th-TH")} → ฿${step3.toLocaleString("th-TH")})`;
+      return `รอบแรกปรับ ฿${step1.toLocaleString("th-TH")}/วัน (เริ่ม${dayName}) หากยังไม่จ่ายคูณต่อเป็นรายสัปดาห์${increment > 0 ? ` +฿${increment.toLocaleString("th-TH")}/สัปดาห์` : ` สัปดาห์ละ ฿${step1.toLocaleString("th-TH")}`} (${dayName}ถัดไป ฿${step2.toLocaleString("th-TH")} → ฿${step3.toLocaleString("th-TH")})`;
     }
 
     if (increment > 0) {
-      return `${firstPeriodLabel}ปรับ ฿${step1.toLocaleString("th-TH")} หากยังไม่จ่ายบวกเพิ่ม${incUnitLabel}ละ +฿${increment.toLocaleString("th-TH")} (฿${step1.toLocaleString("th-TH")} → ฿${step2.toLocaleString("th-TH")} → ฿${step3.toLocaleString("th-TH")})`;
+      return `${firstPeriodLabel}ปรับ ฿${step1.toLocaleString("th-TH")} หากยังไม่จ่ายบวกเพิ่ม${incUnitLabel}ละ +฿${increment.toLocaleString("th-TH")} (฿${step1.toLocaleString("th-TH")} → ฿${step2.toLocaleString("th-TH")} → ฿${step3.toLocaleString("th-TH")})${startDayTag}`;
     }
   }
 
-  return `ปรับคงที่ ฿${safeBase.toLocaleString("th-TH")}/${unitLabel}`;
+  return `ปรับคงที่ ฿${safeBase.toLocaleString("th-TH")}/${unitLabel}${startDayTag}`;
 }
 
 export function toAmount(value: unknown): number {
@@ -520,10 +589,16 @@ export function calculateMemberCarryover(
     lateFeeOptions?.incrementUnit === "day" || lateFeeOptions?.incrementUnit === "week"
       ? lateFeeOptions.incrementUnit
       : feeUnit;
+  const feeDays = normalizeLateFeeDays(
+    lateFeeOptions?.lateFeeDays,
+    feeUnit,
+    feeMode === "progressive" ? feeIncrementUnit : undefined
+  );
   const feeIncrement =
     feeMode === "progressive" ? Math.max(0, roundBaht(toAmount(lateFeeOptions?.increment ?? 0))) : 0;
   const effectiveNowMs = lateFeeOptions?.nowMs ?? Date.now();
   const DAY_MS = 24 * 60 * 60 * 1000;
+  const dayIdxToWeekday = (dayIdx: number): number => (dayIdx === 6 ? 0 : dayIdx + 1);
 
   let effectiveFromMs: number | null = null;
   let effectiveFromWeekStartMs: number | null = null;
@@ -545,11 +620,17 @@ export function calculateMemberCarryover(
           const parsedDate = new Date(snap.effectiveFrom);
           if (isNaN(parsedDate.getTime())) return null;
           const parts = getBangkokDateParts(parsedDate);
+          const snapMode: LateFeeMode = snap.lateFeeMode === "progressive" ? "progressive" : "flat";
           const snapUnit: LateFeeUnit = snap.lateFeeUnit === "day" ? "day" : "week";
           const snapIncrementUnit: LateFeeUnit =
             snap.lateFeeIncrementUnit === "day" || snap.lateFeeIncrementUnit === "week"
               ? snap.lateFeeIncrementUnit
               : snapUnit;
+          const snapDays = normalizeLateFeeDays(
+            snap.lateFeeDays,
+            snapUnit,
+            snapMode === "progressive" ? snapIncrementUnit : undefined
+          );
           return {
             epochId: idx,
             effectiveFromMs: parsedDate.getTime(),
@@ -557,13 +638,14 @@ export function calculateMemberCarryover(
             dayStartMs: fromBangkokComponents(parts.year, parts.month, parts.day, 0, 0, 0, 0).getTime(),
             targetAmountPerMember: Math.max(0, roundBaht(toAmount(snap.targetAmountPerMember))),
             lateFeePerWeek: Math.max(0, roundBaht(toAmount(snap.lateFeePerWeek))),
-            lateFeeMode: (snap.lateFeeMode === "progressive" ? "progressive" : "flat") as LateFeeMode,
+            lateFeeMode: snapMode,
             lateFeeIncrement:
-              snap.lateFeeMode === "progressive"
+              snapMode === "progressive"
                 ? Math.max(0, roundBaht(toAmount(snap.lateFeeIncrement ?? 0)))
                 : 0,
             lateFeeUnit: snapUnit,
             lateFeeIncrementUnit: snapIncrementUnit,
+            lateFeeDays: snapDays,
           };
         })
         .filter((x): x is NonNullable<typeof x> => x !== null)
@@ -582,6 +664,7 @@ export function calculateMemberCarryover(
   let consecutiveOverdueSteps = 0;
   let overdueWeeksCount = 0;
   let activeEpochId: number | null = null;
+  let hasEnteredDailyPhase = false;
 
   const hasCustomLateFee =
     customLateFee !== undefined &&
@@ -652,7 +735,7 @@ export function calculateMemberCarryover(
 
     const rawPaid = roundBaht(txsInWeekWithTime.reduce((sum, item) => sum + toAmount(item.tx.amount), 0));
 
-    // ค่าปรับอัตโนมัติทุกวันจันทร์ 00:00 น. (เมื่อขึ้นสัปดาห์ใหม่แล้วยังมียอดค้างยกมาจากสัปดาห์ก่อน)
+    // ค่าปรับอัตโนมัติ (เมื่อขึ้นสัปดาห์ใหม่แล้วยังมียอดค้างยกมาจากสัปดาห์ก่อน)
     const hasOverdueFromPreviousWeek = !isFirstWeek && currentCarryOver < 0;
 
     let lateFee = 0;
@@ -664,24 +747,24 @@ export function calculateMemberCarryover(
         if (activeEpochId !== null && monSnap.epochId !== activeEpochId) {
           overdueWeeksCount = 0;
           consecutiveOverdueSteps = 0;
+          hasEnteredDailyPhase = false;
         }
         activeEpochId = monSnap.epochId;
 
         const nextRoundAtMonday = overdueWeeksCount + 1;
         const monUnit = getEffectiveUnitForRound(monSnap, nextRoundAtMonday);
+        const monStartWeekday = monSnap.lateFeeDays[0] ?? 1;
         const monBaseFee =
           effectiveCustomLateFee !== null ? effectiveCustomLateFee : monSnap.lateFeePerWeek;
+        const isPureMondayWeekly =
+          monUnit === "week" &&
+          monStartWeekday === 1 &&
+          midWeekSnaps.length === 0;
 
-        const hasAnyDailyRuleInWeek =
-          (monUnit === "day" && monBaseFee > 0) ||
-          midWeekSnaps.some((s) => {
-            const sBase = effectiveCustomLateFee !== null ? effectiveCustomLateFee : s.lateFeePerWeek;
-            return s.lateFeeUnit === "day" && sBase > 0;
-          });
-
-        if (!hasAnyDailyRuleInWeek) {
-          // Pure weekly billing for this week (using monSnap so mid-week changes never bump Monday retroactively)
+        if (isPureMondayWeekly) {
+          // Classic Monday weekly billing (no custom weekday or mid-week change)
           overdueWeeksCount += 1;
+          hasEnteredDailyPhase = false;
           const isRoundOne = overdueWeeksCount === 1;
           if (monBaseFee > 0) {
             if (monSnap.lateFeeMode === "progressive") {
@@ -699,15 +782,8 @@ export function calculateMemberCarryover(
           } else {
             consecutiveOverdueSteps = 0;
           }
-
-          // If a rule change occurred mid-week (e.g. weekly 20 -> weekly 50), prepare next week as Round 1 of the new rule
-          if (weekLatestSnap && weekLatestSnap.epochId !== activeEpochId) {
-            activeEpochId = weekLatestSnap.epochId;
-            overdueWeeksCount = 0;
-            consecutiveOverdueSteps = 0;
-          }
         } else {
-          // Daily or mixed mid-week transition: process strictly day-by-day forward from effectiveFrom without retroactivity
+          // Custom Round-1 start weekday, daily billing, or mid-week rule transitions (strictly forward-only)
           const currentDayIdx = isLastWeek
             ? Math.min(6, Math.max(0, Math.floor((effectiveNowMs - startMs) / DAY_MS)))
             : 6;
@@ -724,78 +800,105 @@ export function calculateMemberCarryover(
             return chosen;
           };
 
-          // If Monday started under a weekly rule (monUnit === "week"), lock in Monday's weekly charge first
-          let mondayLockedWeeklyEpoch: number | null = null;
-          if (monUnit === "week") {
-            overdueWeeksCount += 1;
-            mondayLockedWeeklyEpoch = monSnap.epochId;
-            if (monBaseFee > 0) {
-              if (monSnap.lateFeeMode === "progressive") {
-                consecutiveOverdueSteps += 1;
-                lateFee = roundBaht(monBaseFee + (consecutiveOverdueSteps - 1) * monSnap.lateFeeIncrement);
-              } else {
-                consecutiveOverdueSteps = 0;
-                lateFee = monBaseFee;
-              }
-            }
-          } else {
-            overdueWeeksCount += 1;
-          }
-
+          let weekRoundAdvanced = false;
+          let weeklyChargedForEpoch: number | null = null;
+          let skipWeeklyUntilNextWeek = false;
           let daysCharged = 0;
           let firstDailyFine: number | null = null;
           let lastDailyFine: number | null = null;
           let anyDayEscalated = false;
+          let lastWeeklyStep = 0;
+          let weeklyChargedWeekday: number | null = null;
 
           for (let dayIdx = 0; dayIdx <= currentDayIdx; dayIdx++) {
             const daySnap = getSnapForDay(dayIdx);
+            const weekday = dayIdxToWeekday(dayIdx);
+            const startWeekday = daySnap.lateFeeDays[0] ?? 1;
 
             // Detect mid-week rule switch on a strictly subsequent day (dayIdx > changeDayIdx)
             if (daySnap.epochId !== activeEpochId) {
               activeEpochId = daySnap.epochId;
               consecutiveOverdueSteps = 0;
-              mondayLockedWeeklyEpoch = null;
-              // If the new rule's Round 1 is daily, start Round 1 today; if weekly, wait for next Monday (Round 1 = 0 so next Monday becomes 1)
-              overdueWeeksCount = daySnap.lateFeeUnit === "day" ? 1 : 0;
-            }
-
-            if (mondayLockedWeeklyEpoch === daySnap.epochId) {
-              // Already billed once at Monday 00:00 under this weekly snapshot; check early payoff before future days
-              const dayEndMs = Math.min(endMs, startMs + (dayIdx + 1) * DAY_MS - 1);
-              const paidUpToDay = roundBaht(
-                txsInWeekWithTime
-                  .filter(({ txMs }) => txMs <= dayEndMs)
-                  .reduce((sum, item) => sum + toAmount(item.tx.amount), 0)
-              );
-              if (roundBaht(paidUpToDay + currentCarryOver - lateFee) >= weekTarget) {
-                break;
-              }
-              continue;
-            }
-
-            const dayActiveUnit = getEffectiveUnitForRound(daySnap, Math.max(1, overdueWeeksCount));
-            const dayBaseFee =
-              effectiveCustomLateFee !== null ? effectiveCustomLateFee : daySnap.lateFeePerWeek;
-
-            if (overdueWeeksCount >= 1 && dayActiveUnit === "day" && dayBaseFee > 0) {
-              const escalateDaily =
-                daySnap.lateFeeMode === "progressive" && daySnap.lateFeeIncrementUnit === "day";
-
-              if (escalateDaily) {
-                consecutiveOverdueSteps += 1;
-                anyDayEscalated = anyDayEscalated || daySnap.lateFeeIncrement > 0;
+              weeklyChargedForEpoch = null;
+              weekRoundAdvanced = false;
+              hasEnteredDailyPhase = false;
+              // If already penalized earlier this week under the prior rule, wait until next week before charging another weekly rule
+              skipWeeklyUntilNextWeek = lateFee > 0;
+              const snapStartDayIdx = startWeekday === 0 ? 6 : startWeekday - 1;
+              if (daySnap.lateFeeUnit === "day" && dayIdx >= snapStartDayIdx) {
+                overdueWeeksCount = 1;
+                weekRoundAdvanced = true;
+                hasEnteredDailyPhase = true;
               } else {
-                consecutiveOverdueSteps = Math.max(1, consecutiveOverdueSteps);
+                overdueWeeksCount = 0;
               }
+            }
 
-              const stepFine = escalateDaily
-                ? roundBaht(dayBaseFee + (consecutiveOverdueSteps - 1) * daySnap.lateFeeIncrement)
-                : dayBaseFee;
+            const candidateRound = weekRoundAdvanced ? overdueWeeksCount : overdueWeeksCount + 1;
+            const candidateUnit = getEffectiveUnitForRound(daySnap, candidateRound);
 
-              if (firstDailyFine === null) firstDailyFine = stepFine;
-              lastDailyFine = stepFine;
-              lateFee = roundBaht(lateFee + stepFine);
-              daysCharged += 1;
+            if (candidateUnit === "week") {
+              // Weekly cycle triggers on the selected weekday (startWeekday)
+              if (weekday === startWeekday) {
+                if (!weekRoundAdvanced && !skipWeeklyUntilNextWeek) {
+                  overdueWeeksCount = candidateRound;
+                  weekRoundAdvanced = true;
+                }
+                if (!skipWeeklyUntilNextWeek && weeklyChargedForEpoch !== daySnap.epochId) {
+                  weeklyChargedForEpoch = daySnap.epochId;
+                  weeklyChargedWeekday = weekday;
+                  hasEnteredDailyPhase = false;
+                  const dayBaseFee =
+                    effectiveCustomLateFee !== null ? effectiveCustomLateFee : daySnap.lateFeePerWeek;
+                  if (dayBaseFee > 0) {
+                    if (daySnap.lateFeeMode === "progressive") {
+                      consecutiveOverdueSteps += 1;
+                      lastWeeklyStep = consecutiveOverdueSteps;
+                      const wkFine = roundBaht(dayBaseFee + (consecutiveOverdueSteps - 1) * daySnap.lateFeeIncrement);
+                      lateFee = roundBaht(lateFee + wkFine);
+                    } else {
+                      consecutiveOverdueSteps = 0;
+                      lateFee = roundBaht(lateFee + dayBaseFee);
+                    }
+                  } else {
+                    consecutiveOverdueSteps = 0;
+                  }
+                }
+              }
+            } else {
+              // Daily cycle ("ถ้าเป็นแบบวันก็ให้ปรับตามวัน"): starts on startWeekday, then charges every consecutive day thereafter
+              const dailyCanStartToday = hasEnteredDailyPhase || weekday === startWeekday;
+              if (dailyCanStartToday) {
+                if (!hasEnteredDailyPhase) {
+                  hasEnteredDailyPhase = true;
+                }
+                if (!weekRoundAdvanced) {
+                  overdueWeeksCount = candidateRound;
+                  weekRoundAdvanced = true;
+                }
+                const dayBaseFee =
+                  effectiveCustomLateFee !== null ? effectiveCustomLateFee : daySnap.lateFeePerWeek;
+                if (overdueWeeksCount >= 1 && dayBaseFee > 0) {
+                  const escalateDaily =
+                    daySnap.lateFeeMode === "progressive" && daySnap.lateFeeIncrementUnit === "day";
+
+                  if (escalateDaily) {
+                    consecutiveOverdueSteps += 1;
+                    anyDayEscalated = anyDayEscalated || daySnap.lateFeeIncrement > 0;
+                  } else {
+                    consecutiveOverdueSteps = Math.max(1, consecutiveOverdueSteps);
+                  }
+
+                  const stepFine = escalateDaily
+                    ? roundBaht(dayBaseFee + (consecutiveOverdueSteps - 1) * daySnap.lateFeeIncrement)
+                    : dayBaseFee;
+
+                  if (firstDailyFine === null) firstDailyFine = stepFine;
+                  lastDailyFine = stepFine;
+                  lateFee = roundBaht(lateFee + stepFine);
+                  daysCharged += 1;
+                }
+              }
             }
 
             const dayEndMs = Math.min(endMs, startMs + (dayIdx + 1) * DAY_MS - 1);
@@ -816,6 +919,16 @@ export function calculateMemberCarryover(
             } else {
               lateFeeDetail = `${overdueWeeksCount === 1 && weekLatestSnap?.lateFeeMode === "progressive" ? "รอบแรกเลยกำหนด" : "เลยกำหนด"} ${daysCharged} วัน (วันละ ฿${firstDailyFine.toLocaleString("th-TH")})`;
             }
+          } else if (weeklyChargedWeekday !== null && lateFee > 0) {
+            const activeSnapForDetail = getSnapForDay(currentDayIdx);
+            const weekdayLabel = THAI_WEEKDAY_LABELS[weeklyChargedWeekday]?.full || "วันจันทร์";
+            if (overdueWeeksCount === 1 && activeSnapForDetail.lateFeeMode === "progressive" && activeSnapForDetail.lateFeeIncrementUnit === "day") {
+              lateFeeDetail = `รอบแรก (รายสัปดาห์ ${weekdayLabel} ฿${lateFee.toLocaleString("th-TH")})`;
+            } else if (activeSnapForDetail.lateFeeMode === "progressive" && activeSnapForDetail.lateFeeIncrement > 0) {
+              lateFeeDetail = `ค้างต่อเนื่องสัปดาห์ที่ ${lastWeeklyStep}${weeklyChargedWeekday !== 1 ? ` • ปรับ${weekdayLabel}` : ""}`;
+            } else if (weeklyChargedWeekday !== 1) {
+              lateFeeDetail = `ปรับประจำ${weekdayLabel}`;
+            }
           }
 
           // If another mid-week switch happened on the very last day of the week (Sunday), reset epoch for next week
@@ -823,6 +936,7 @@ export function calculateMemberCarryover(
             activeEpochId = weekLatestSnap.epochId;
             overdueWeeksCount = 0;
             consecutiveOverdueSteps = 0;
+            hasEnteredDailyPhase = false;
           }
         }
       } else {
@@ -839,8 +953,9 @@ export function calculateMemberCarryover(
           if (isBeforeEffectiveRule) {
             lateFee = weekBaseLateFee;
           } else {
-            overdueWeeksCount += 1;
-            const isRoundOne = overdueWeeksCount === 1;
+            const startWeekday = feeDays[0] ?? 1;
+            const nextRound = overdueWeeksCount + 1;
+            const isRoundOne = nextRound === 1;
             const activePeriodUnitForWeek: LateFeeUnit =
               feeMode === "progressive"
                 ? isRoundOne
@@ -848,14 +963,15 @@ export function calculateMemberCarryover(
                   : feeIncrementUnit
                 : feeUnit;
 
+            const currentDayIdx = isLastWeek
+              ? Math.min(6, Math.max(0, Math.floor((effectiveNowMs - startMs) / DAY_MS)))
+              : 6;
+
             if (activePeriodUnitForWeek === "day") {
               const startDayIdx =
                 effectiveFromDayStartMs !== null && startMs === effectiveFromWeekStartMs
                   ? Math.min(7, Math.floor((effectiveFromDayStartMs - startMs) / DAY_MS) + (isMidWeekTransition ? 1 : 0))
                   : 0;
-              const currentDayIdx = isLastWeek
-                ? Math.min(6, Math.max(0, Math.floor((effectiveNowMs - startMs) / DAY_MS)))
-                : 6;
 
               let daysCharged = 0;
               if (feeMode !== "progressive") consecutiveOverdueSteps = 0;
@@ -863,12 +979,19 @@ export function calculateMemberCarryover(
               const firstStepInWeek = escalatePerDay ? consecutiveOverdueSteps + 1 : 1;
 
               for (let dayIdx = startDayIdx; dayIdx <= currentDayIdx; dayIdx++) {
-                if (escalatePerDay) consecutiveOverdueSteps += 1;
-                const stepFine = escalatePerDay
-                  ? roundBaht(weekBaseLateFee + (consecutiveOverdueSteps - 1) * feeIncrement)
-                  : weekBaseLateFee;
-                lateFee = roundBaht(lateFee + stepFine);
-                daysCharged += 1;
+                const weekday = dayIdxToWeekday(dayIdx);
+                if (!hasEnteredDailyPhase && weekday === startWeekday) {
+                  hasEnteredDailyPhase = true;
+                  overdueWeeksCount = nextRound;
+                }
+                if (hasEnteredDailyPhase) {
+                  if (escalatePerDay) consecutiveOverdueSteps += 1;
+                  const stepFine = escalatePerDay
+                    ? roundBaht(weekBaseLateFee + (consecutiveOverdueSteps - 1) * feeIncrement)
+                    : weekBaseLateFee;
+                  lateFee = roundBaht(lateFee + stepFine);
+                  daysCharged += 1;
+                }
 
                 const dayEndMs = Math.min(endMs, startMs + (dayIdx + 1) * DAY_MS - 1);
                 const paidUpToDay = roundBaht(
@@ -880,8 +1003,6 @@ export function calculateMemberCarryover(
               }
               if (feeMode === "progressive" && !escalatePerDay && daysCharged > 0) {
                 consecutiveOverdueSteps = Math.max(1, consecutiveOverdueSteps);
-              } else if (daysCharged === 0) {
-                overdueWeeksCount = Math.max(0, overdueWeeksCount - 1);
               }
               if (daysCharged > 0) {
                 if (escalatePerDay && feeIncrement > 0) {
@@ -896,21 +1017,41 @@ export function calculateMemberCarryover(
                 }
               }
             } else if (!isMidWeekTransition) {
-              if (feeMode === "progressive") {
-                consecutiveOverdueSteps += 1;
-                lateFee = roundBaht(weekBaseLateFee + (consecutiveOverdueSteps - 1) * feeIncrement);
-                if (isRoundOne && feeIncrementUnit === "day") {
-                  lateFeeDetail = `รอบแรก (รายสัปดาห์ ฿${lateFee.toLocaleString("th-TH")})`;
-                } else if (feeIncrement > 0) {
-                  lateFeeDetail = `ค้างต่อเนื่องสัปดาห์ที่ ${consecutiveOverdueSteps}`;
+              // Weekly fine respecting chosen start weekday
+              let chargedWeekly = false;
+              for (let dayIdx = 0; dayIdx <= currentDayIdx; dayIdx++) {
+                const weekday = dayIdxToWeekday(dayIdx);
+                if (weekday === startWeekday && !chargedWeekly) {
+                  chargedWeekly = true;
+                  hasEnteredDailyPhase = false;
+                  overdueWeeksCount = nextRound;
+                  if (feeMode === "progressive") {
+                    consecutiveOverdueSteps += 1;
+                    lateFee = roundBaht(weekBaseLateFee + (consecutiveOverdueSteps - 1) * feeIncrement);
+                    if (isRoundOne && feeIncrementUnit === "day") {
+                      lateFeeDetail = `รอบแรก (รายสัปดาห์${weekday !== 1 ? ` ${THAI_WEEKDAY_LABELS[weekday]?.full}` : ""} ฿${lateFee.toLocaleString("th-TH")})`;
+                    } else if (feeIncrement > 0) {
+                      lateFeeDetail = `ค้างต่อเนื่องสัปดาห์ที่ ${consecutiveOverdueSteps}${weekday !== 1 ? ` • ปรับ${THAI_WEEKDAY_LABELS[weekday]?.full}` : ""}`;
+                    } else if (weekday !== 1) {
+                      lateFeeDetail = `ปรับประจำ${THAI_WEEKDAY_LABELS[weekday]?.full}`;
+                    }
+                  } else {
+                    consecutiveOverdueSteps = 0;
+                    lateFee = weekBaseLateFee;
+                    if (weekday !== 1) {
+                      lateFeeDetail = `ปรับประจำ${THAI_WEEKDAY_LABELS[weekday]?.full}`;
+                    }
+                  }
                 }
-              } else {
-                consecutiveOverdueSteps = 0;
-                lateFee = weekBaseLateFee;
+
+                const dayEndMs = Math.min(endMs, startMs + (dayIdx + 1) * DAY_MS - 1);
+                const paidUpToDay = roundBaht(
+                  txsInWeekWithTime
+                    .filter(({ txMs }) => txMs <= dayEndMs)
+                    .reduce((sum, item) => sum + toAmount(item.tx.amount), 0)
+                );
+                if (chargedWeekly || roundBaht(paidUpToDay + currentCarryOver - lateFee) >= weekTarget) break;
               }
-            } else {
-              // Weekly rule changed mid-week: do not retroactively penalize current week
-              overdueWeeksCount = Math.max(0, overdueWeeksCount - 1);
             }
           }
         }
@@ -918,6 +1059,7 @@ export function calculateMemberCarryover(
     } else {
       consecutiveOverdueSteps = 0;
       overdueWeeksCount = 0;
+      hasEnteredDailyPhase = false;
       if (weekLatestSnap) {
         activeEpochId = weekLatestSnap.epochId;
       }

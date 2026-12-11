@@ -12,6 +12,8 @@ import { collection, doc, getDoc, setDoc, deleteDoc, updateDoc, onSnapshot, writ
 import { db } from "./lib/firebase";
 import { restoreStarterGroupData } from "./lib/restoreStarterData";
 import {
+  ALL_WEEKDAYS,
+  THAI_WEEKDAY_LABELS,
   buildUpdatedRuleHistory,
   calculateMemberCarryover,
   formatLateFeeRuleText,
@@ -20,6 +22,7 @@ import {
   getGroupLateFeeOptions,
   getMondayOfDate,
   normalizeDateString,
+  normalizeLateFeeDays,
   parseTxDateTime,
   roundBaht,
   toAmount,
@@ -169,6 +172,7 @@ export default function App() {
   const [editLateFeeIncrement, setEditLateFeeIncrement] = useState<number>(0);
   const [editLateFeeUnit, setEditLateFeeUnit] = useState<LateFeeUnit>("week");
   const [editLateFeeIncrementUnit, setEditLateFeeIncrementUnit] = useState<LateFeeUnit>("week");
+  const [editLateFeeDays, setEditLateFeeDays] = useState<number[]>([1]);
   const [editLateFeeNote, setEditLateFeeNote] = useState("");
   const [editLeaderPasscode, setEditLeaderPasscode] = useState("");
   const [editCoLeadersInput, setEditCoLeadersInput] = useState("");
@@ -512,6 +516,7 @@ export default function App() {
           lateFeeMode: "flat",
           lateFeeIncrement: 0,
           lateFeeUnit: "week",
+          lateFeeDays: [1],
         },
       ],
     };
@@ -849,7 +854,8 @@ export default function App() {
     lateFeeMode: LateFeeMode = "flat",
     lateFeeIncrement: number = 0,
     lateFeeUnit: LateFeeUnit = "week",
-    lateFeeIncrementUnit?: LateFeeUnit
+    lateFeeIncrementUnit?: LateFeeUnit,
+    lateFeeDays?: number[]
   ) => {
     if (!activeGroupId) return;
     if (!isLeader) {
@@ -864,7 +870,16 @@ export default function App() {
         lateFeeMode === "progressive" && (lateFeeIncrementUnit === "day" || lateFeeIncrementUnit === "week")
           ? lateFeeIncrementUnit
           : lateFeeUnit;
-      const isSpecialRule = lateFeeMode === "progressive" || lateFeeUnit === "day";
+      const safeDays = normalizeLateFeeDays(
+        lateFeeDays ?? existingGroup?.lateFeeDays,
+        lateFeeUnit,
+        lateFeeMode === "progressive" ? safeIncrementUnit : undefined
+      );
+      const isSpecialRule =
+        lateFeeMode === "progressive" ||
+        lateFeeUnit === "day" ||
+        safeDays.length !== 1 ||
+        safeDays[0] !== 1;
       const nowIso = new Date().toISOString();
 
       const { ruleHistory, financialRuleChanged } = buildUpdatedRuleHistory(
@@ -876,6 +891,7 @@ export default function App() {
           lateFeeIncrement: safeIncrement,
           lateFeeUnit,
           lateFeeIncrementUnit: safeIncrementUnit,
+          lateFeeDays: safeDays,
         },
         nowIso
       );
@@ -890,6 +906,7 @@ export default function App() {
         lateFeeIncrement: safeIncrement,
         lateFeeUnit,
         lateFeeIncrementUnit: safeIncrementUnit,
+        lateFeeDays: safeDays,
         lateFeeEffectiveFrom,
         ruleHistory,
         lateFeeNote,
@@ -1543,7 +1560,16 @@ export default function App() {
         editLateFeeMode === "progressive" ? Math.max(0, roundBaht(toAmount(editLateFeeIncrement))) : 0;
       const nextIncrementUnit: LateFeeUnit =
         editLateFeeMode === "progressive" ? editLateFeeIncrementUnit : editLateFeeUnit;
-      const isSpecialRule = editLateFeeMode === "progressive" || editLateFeeUnit === "day";
+      const nextLateFeeDays = normalizeLateFeeDays(
+        editLateFeeDays,
+        editLateFeeUnit,
+        editLateFeeMode === "progressive" ? nextIncrementUnit : undefined
+      );
+      const isSpecialRule =
+        editLateFeeMode === "progressive" ||
+        editLateFeeUnit === "day" ||
+        nextLateFeeDays.length !== 1 ||
+        nextLateFeeDays[0] !== 1;
       const nowIso = new Date().toISOString();
 
       const { ruleHistory, financialRuleChanged } = buildUpdatedRuleHistory(
@@ -1555,6 +1581,7 @@ export default function App() {
           lateFeeIncrement: nextIncrement,
           lateFeeUnit: editLateFeeUnit,
           lateFeeIncrementUnit: nextIncrementUnit,
+          lateFeeDays: nextLateFeeDays,
         },
         nowIso
       );
@@ -1574,6 +1601,7 @@ export default function App() {
           lateFeeIncrement: nextIncrement,
           lateFeeUnit: editLateFeeUnit,
           lateFeeIncrementUnit: nextIncrementUnit,
+          lateFeeDays: nextLateFeeDays,
           lateFeeEffectiveFrom: nextEffectiveFrom,
           ruleHistory,
           lateFeeNote: editLateFeeNote.trim(),
@@ -1997,11 +2025,19 @@ export default function App() {
       group.lateFeeIncrementUnit === "day" || group.lateFeeIncrementUnit === "week"
         ? group.lateFeeIncrementUnit
         : initialFirstUnit;
+    const initialMode: LateFeeMode = group.lateFeeMode === "progressive" ? "progressive" : "flat";
     setEditLateFeePerWeek(group.lateFeePerWeek || 0);
-    setEditLateFeeMode(group.lateFeeMode === "progressive" ? "progressive" : "flat");
+    setEditLateFeeMode(initialMode);
     setEditLateFeeIncrement(group.lateFeeIncrement || 0);
     setEditLateFeeUnit(initialFirstUnit);
     setEditLateFeeIncrementUnit(initialIncrementUnit);
+    setEditLateFeeDays(
+      normalizeLateFeeDays(
+        group.lateFeeDays,
+        initialFirstUnit,
+        initialMode === "progressive" ? initialIncrementUnit : undefined
+      )
+    );
     setEditLateFeeNote(group.lateFeeNote || "");
     setEditGroupDesc(group.description || "");
     setEditGroupPasscode(group.passcode || "");
@@ -2448,6 +2484,7 @@ export default function App() {
                   lateFeeIncrement={activeGroup.lateFeeIncrement || 0}
                   lateFeeUnit={activeGroup.lateFeeUnit || "week"}
                   lateFeeIncrementUnit={activeGroup.lateFeeIncrementUnit || activeGroup.lateFeeUnit || "week"}
+                  lateFeeDays={activeGroup.lateFeeDays}
                   lateFeeEffectiveFrom={activeGroup.lateFeeEffectiveFrom}
                   ruleHistory={activeGroup.ruleHistory}
                   lateFeeNote={activeGroup.lateFeeNote || ""}
@@ -3148,7 +3185,7 @@ export default function App() {
                                   : "bg-slate-900/70 border-slate-800 text-slate-400 hover:border-slate-700 hover:text-slate-200"
                               }`}
                             >
-                              <span>รายสัปดาห์ (ทุกจันทร์)</span>
+                              <span>รายสัปดาห์ (สัปดาห์ละ 1 ครั้ง)</span>
                             </button>
                             <button
                               type="button"
@@ -3159,11 +3196,73 @@ export default function App() {
                                   : "bg-slate-900/70 border-slate-800 text-slate-400 hover:border-slate-700 hover:text-slate-200"
                               }`}
                             >
-                              <span>รายวัน (ทุกวันที่ยังค้าง)</span>
+                              <span>รายวัน (ปรับตามวันทุกวัน)</span>
                             </button>
                           </div>
                         </div>
                       )}
+
+                      {/* Single Round-1 Start Weekday Selector */}
+                      {(() => {
+                        const selectedStartDay = editLateFeeDays[0] ?? 1;
+                        const dayFullName = THAI_WEEKDAY_LABELS[selectedStartDay]?.full || "วันจันทร์";
+
+                        let helperDesc = "";
+                        if (editLateFeeMode === "progressive") {
+                          if (editLateFeeUnit === "week" && editLateFeeIncrementUnit === "week") {
+                            helperDesc = `รอบแรกเริ่มปรับใน${dayFullName} และรอบคูณเพิ่มสัปดาห์ถัดไปจะปรับทุก${dayFullName}`;
+                          } else if (editLateFeeUnit === "week" && editLateFeeIncrementUnit === "day") {
+                            helperDesc = `รอบแรกปรับรายสัปดาห์ใน${dayFullName} จากนั้นสัปดาห์ถัดไปจะเริ่มคูณเพิ่มรายวันตั้งแต่${dayFullName}เป็นต้นไปทุกวัน`;
+                          } else if (editLateFeeUnit === "day" && editLateFeeIncrementUnit === "day") {
+                            helperDesc = `รอบแรกเริ่มปรับใน${dayFullName} และคูณเพิ่มเป็นรายวันต่อเนื่องทุกวันจนกว่าจะโอนครบ`;
+                          } else {
+                            helperDesc = `รอบแรกปรับรายวันตั้งแต่${dayFullName} จากนั้นสัปดาห์ถัดไปจะคูณเพิ่มรายสัปดาห์ทุก${dayFullName}`;
+                          }
+                        } else if (editLateFeeUnit === "day") {
+                          helperDesc = `รอบแรกเริ่มปรับใน${dayFullName} จากนั้นจะปรับรายวันต่อเนื่องทุกวันจนกว่าจะโอนครบ`;
+                        } else {
+                          helperDesc = `คิดค่าปรับประจำสัปดาห์ทุก${dayFullName} เวลา 00:00 น. (หากโอนครบก่อนถึง${dayFullName}จะไม่ถูกปรับ)`;
+                        }
+
+                        return (
+                          <div className="bg-slate-900/60 border border-slate-800/90 rounded-xl p-3 space-y-2.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <label className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
+                                <Clock className="w-3.5 h-3.5 text-amber-400" />
+                                <span>เลือกวันเริ่มปรับรอบแรก (ปรับวันไหน)</span>
+                              </label>
+                              <span className="text-[10px] font-semibold text-amber-300 bg-amber-500/10 border border-amber-500/30 px-2 py-0.5 rounded-lg">
+                                เริ่มรอบแรก: {dayFullName}
+                              </span>
+                            </div>
+
+                            <div className="grid grid-cols-7 gap-1.5">
+                              {ALL_WEEKDAYS.map((dayNum) => {
+                                const isSelected = selectedStartDay === dayNum;
+                                return (
+                                  <button
+                                    key={dayNum}
+                                    type="button"
+                                    onClick={() => setEditLateFeeDays([dayNum])}
+                                    className={`py-2 rounded-xl border text-xs font-bold transition cursor-pointer flex flex-col items-center justify-center ${
+                                      isSelected
+                                        ? "bg-rose-500/20 border-rose-400/70 text-rose-200 shadow-sm"
+                                        : "bg-slate-950/70 border-slate-800 text-slate-500 hover:border-slate-700 hover:text-slate-300"
+                                    }`}
+                                    title={THAI_WEEKDAY_LABELS[dayNum]?.full}
+                                  >
+                                    <span>{THAI_WEEKDAY_LABELS[dayNum]?.short}</span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+
+                            <p className="text-[10px] text-slate-400 leading-relaxed">
+                              {helperDesc}
+                            </p>
+                          </div>
+                        );
+                      })()}
 
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                         <div>
@@ -3238,6 +3337,7 @@ export default function App() {
                               increment: editLateFeeIncrement,
                               unit: editLateFeeUnit,
                               incrementUnit: editLateFeeMode === "progressive" ? editLateFeeIncrementUnit : editLateFeeUnit,
+                              lateFeeDays: editLateFeeDays,
                             })}
                           </span>
                         </p>
@@ -3250,8 +3350,8 @@ export default function App() {
                                 ? `ตัวอย่าง: รอบแรกทั้งสัปดาห์ (+฿${editLateFeePerWeek}) → หากยังค้าง รอบคูณรายวัน: วันที่ 1 (+฿${roundBaht(editLateFeePerWeek + editLateFeeIncrement)}) → วันที่ 2 (+฿${roundBaht(editLateFeePerWeek + editLateFeeIncrement * 2)})`
                                 : `ตัวอย่าง: รอบแรกปรับรายวัน (วันละ +฿${editLateFeePerWeek}) → หากยังค้าง รอบคูณรายสัปดาห์: สัปดาห์ที่ 2 (+฿${roundBaht(editLateFeePerWeek + editLateFeeIncrement)}) → สัปดาห์ที่ 3 (+฿${roundBaht(editLateFeePerWeek + editLateFeeIncrement * 2)})`
                               : editLateFeeUnit === "day"
-                              ? `ตัวอย่าง: ค้าง 1 วัน +฿${editLateFeePerWeek} • ค้าง 3 วัน +฿${roundBaht(editLateFeePerWeek * 3)} (หยุดคิดทันทีเมื่อโอนครบ)`
-                              : "ตัดรอบคิดค่าปรับอัตโนมัติทุกวันจันทร์ เวลา 00:00 น."}
+                              ? `ตัวอย่าง: เริ่มปรับ${THAI_WEEKDAY_LABELS[editLateFeeDays[0] ?? 1]?.full || "วันจันทร์"} ค้าง 1 วัน +฿${editLateFeePerWeek} • ค้าง 3 วัน +฿${roundBaht(editLateFeePerWeek * 3)} (หยุดคิดทันทีเมื่อโอนครบ)`
+                              : `ตัดรอบคิดค่าปรับอัตโนมัติทุก${THAI_WEEKDAY_LABELS[editLateFeeDays[0] ?? 1]?.full || "วันจันทร์"} เวลา 00:00 น.`}
                           </p>
                         )}
                         <p className="text-[10px] text-emerald-300/90 pt-1 border-t border-slate-800/80">
